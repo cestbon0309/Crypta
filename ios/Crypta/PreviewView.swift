@@ -1029,18 +1029,19 @@ private final class LiquidGlassSeekBarView: UIView {
     private(set) var isDragging = false
     private var currentValue: CGFloat = 0
     private var isPressed = false
-    private var pressGeneration = 0
     private var grabOffsetX: CGFloat = 0
 
-    private let restTrackHeight: CGFloat = 5.5
-    private let pressedTrackHeight: CGFloat = 7.5
-    private let restThumbSize = CGSize(width: 34, height: 21)
-    private let pressedThumbSize = CGSize(width: 54, height: 32)
+    // Matches native iOS 26/27 UISlider proportions: constant 6pt track
+    // (magnified optically by the glass lens rather than resized) and a fuller
+    // pill that expands ~1.47x on press.
+    private let trackHeight: CGFloat = 6.0
+    private let restThumbSize = CGSize(width: 38, height: 24)
+    private let pressedThumbSize = CGSize(width: 56, height: 35)
 
     private let trackBackgroundView = UIView()
     private let trackFillView = UIView()
     // Decouples instant horizontal thumb tracking (never animated, zero inertia)
-    // from the spring-animated press/release Liquid Glass morph on glassView/solidFillView.
+    // from the spring-animated press/release Liquid Glass morph on glassView.
     private let thumbPositionView = UIView()
     private let glassView = UIVisualEffectView(effect: nil)
     private let solidFillView = UIView()
@@ -1080,9 +1081,18 @@ private final class LiquidGlassSeekBarView: UIView {
         glassView.bounds = CGRect(origin: .zero, size: restThumbSize)
         glassView.center = CGPoint(x: 0.5, y: 0.5)
         if #available(iOS 26.0, *) {
+            // Keep UIGlassEffect permanently installed instead of toggling
+            // nil <-> UIGlassEffect (which snaps abruptly on iOS 26/27). The
+            // opaque white fill inside contentView melts away smoothly to
+            // reveal the already-active refractive lens underneath.
+            let glass = UIGlassEffect(style: .clear)
+            glass.isInteractive = true
+            glass.tintColor = UIColor.white.withAlphaComponent(0.08)
+            glassView.effect = glass
             glassView.cornerConfiguration = .capsule()
             glassView.clipsToBounds = false
         } else {
+            glassView.effect = UIBlurEffect(style: .systemUltraThinMaterialLight)
             glassView.clipsToBounds = true
             glassView.layer.cornerRadius = restThumbSize.height / 2
             glassView.layer.cornerCurve = .continuous
@@ -1093,16 +1103,24 @@ private final class LiquidGlassSeekBarView: UIView {
 
         solidFillView.backgroundColor = .white
         solidFillView.isUserInteractionEnabled = false
-        solidFillView.clipsToBounds = false
-        solidFillView.bounds = CGRect(origin: .zero, size: restThumbSize)
-        solidFillView.center = CGPoint(x: 0.5, y: 0.5)
-        solidFillView.layer.cornerRadius = restThumbSize.height / 2
-        solidFillView.layer.cornerCurve = .continuous
-        solidFillView.layer.shadowColor = UIColor.black.cgColor
-        solidFillView.layer.shadowOpacity = 0.28
-        solidFillView.layer.shadowRadius = 4.0
-        solidFillView.layer.shadowOffset = CGSize(width: 0, height: 1.5)
-        thumbPositionView.addSubview(solidFillView)
+        if #available(iOS 26.0, *) {
+            solidFillView.frame = CGRect(origin: .zero, size: restThumbSize)
+            solidFillView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            solidFillView.cornerConfiguration = .capsule()
+            solidFillView.clipsToBounds = true
+            glassView.contentView.addSubview(solidFillView)
+        } else {
+            solidFillView.bounds = CGRect(origin: .zero, size: restThumbSize)
+            solidFillView.center = CGPoint(x: 0.5, y: 0.5)
+            solidFillView.clipsToBounds = false
+            solidFillView.layer.cornerRadius = restThumbSize.height / 2
+            solidFillView.layer.cornerCurve = .continuous
+            solidFillView.layer.shadowColor = UIColor.black.cgColor
+            solidFillView.layer.shadowOpacity = 0.28
+            solidFillView.layer.shadowRadius = 4.0
+            solidFillView.layer.shadowOffset = CGSize(width: 0, height: 1.5)
+            thumbPositionView.addSubview(solidFillView)
+        }
 
         updateAccessibilityValue()
     }
@@ -1128,7 +1146,7 @@ private final class LiquidGlassSeekBarView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        updateTrackVerticalGeometry(height: isPressed ? pressedTrackHeight : restTrackHeight)
+        updateTrackVerticalGeometry()
         updatePositionGeometry()
     }
 
@@ -1154,13 +1172,13 @@ private final class LiquidGlassSeekBarView: UIView {
         return min(max((x - minX) / (maxX - minX), 0), 1)
     }
 
-    private func updateTrackVerticalGeometry(height: CGFloat) {
+    private func updateTrackVerticalGeometry() {
         let w = bounds.width
-        let targetFrame = CGRect(x: 0, y: (bounds.height - height) / 2, width: w, height: height)
+        let targetFrame = CGRect(x: 0, y: (bounds.height - trackHeight) / 2, width: w, height: trackHeight)
         if trackBackgroundView.frame != targetFrame {
             trackBackgroundView.frame = targetFrame
         }
-        let radius = height / 2
+        let radius = trackHeight / 2
         if trackBackgroundView.layer.cornerRadius != radius {
             trackBackgroundView.layer.cornerRadius = radius
         }
@@ -1169,64 +1187,62 @@ private final class LiquidGlassSeekBarView: UIView {
     private func updatePositionGeometry() {
         let w = bounds.width
         guard w > 0 else { return }
-        let h = trackBackgroundView.bounds.height > 0 ? trackBackgroundView.bounds.height : restTrackHeight
-        trackFillView.frame = CGRect(x: 0, y: 0, width: w * currentValue, height: h)
+        trackFillView.frame = CGRect(x: 0, y: 0, width: w * currentValue, height: trackHeight)
         thumbPositionView.center = CGPoint(x: thumbCenterX(for: currentValue), y: bounds.midY)
-    }
-
-    private func makePressedGlassEffect() -> UIVisualEffect {
-        if #available(iOS 26.0, *) {
-            let glass = UIGlassEffect(style: .clear)
-            glass.isInteractive = false
-            return glass
-        } else {
-            return UIBlurEffect(style: .systemUltraThinMaterialLight)
-        }
     }
 
     private func setPressed(_ pressed: Bool, animated: Bool) {
         guard isPressed != pressed else { return }
         isPressed = pressed
-        pressGeneration &+= 1
-        let gen = pressGeneration
 
         let targetBounds = CGRect(origin: .zero, size: pressed ? pressedThumbSize : restThumbSize)
         let targetRadius = targetBounds.height / 2
-        let targetTrackHeight = pressed ? pressedTrackHeight : restTrackHeight
-        let targetEffect: UIVisualEffect? = pressed ? makePressedGlassEffect() : nil
 
-        let applyState = {
+        let applyGeometry = {
             self.glassView.bounds = targetBounds
-            self.solidFillView.bounds = targetBounds
-            self.solidFillView.layer.cornerRadius = targetRadius
-            self.solidFillView.alpha = pressed ? 0 : 1
             if #available(iOS 26.0, *) {
-                self.glassView.effect = targetEffect
+                self.glassView.layoutIfNeeded()
+                self.solidFillView.frame = targetBounds
             } else {
                 self.glassView.layer.cornerRadius = targetRadius
-                self.glassView.effect = targetEffect
+                self.solidFillView.bounds = targetBounds
+                self.solidFillView.layer.cornerRadius = targetRadius
             }
-            self.updateTrackVerticalGeometry(height: targetTrackHeight)
+        }
+
+        let applyMaterial = {
+            self.solidFillView.alpha = pressed ? 0 : 1
         }
 
         if animated {
-            let duration: TimeInterval = pressed ? 0.26 : 0.22
-            let damping: CGFloat = pressed ? 0.78 : 0.86
-            let velocity: CGFloat = pressed ? 0.35 : 0.15
+            // Separate spring physics for capsule expansion from a gentle
+            // ease curve for opacity so the white pill melts gradually into
+            // translucent Liquid Glass instead of snapping out on frame 1.
+            let geomDuration: TimeInterval = pressed ? 0.38 : 0.34
+            let geomDamping: CGFloat = pressed ? 0.78 : 0.86
+            let geomVelocity: CGFloat = pressed ? 0.15 : 0.10
             UIView.animate(
-                withDuration: duration,
+                withDuration: geomDuration,
                 delay: 0,
-                usingSpringWithDamping: damping,
-                initialSpringVelocity: velocity,
+                usingSpringWithDamping: geomDamping,
+                initialSpringVelocity: geomVelocity,
                 options: [.beginFromCurrentState, .allowUserInteraction],
-                animations: applyState,
-                completion: { [weak self] _ in
-                    guard let self, self.pressGeneration == gen, !self.isPressed else { return }
-                    self.glassView.effect = nil
-                }
+                animations: applyGeometry
+            )
+
+            let matDuration: TimeInterval = pressed ? 0.28 : 0.24
+            let matOptions: UIView.AnimationOptions = pressed
+                ? [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+                : [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction]
+            UIView.animate(
+                withDuration: matDuration,
+                delay: 0,
+                options: matOptions,
+                animations: applyMaterial
             )
         } else {
-            applyState()
+            applyGeometry()
+            applyMaterial()
         }
     }
 

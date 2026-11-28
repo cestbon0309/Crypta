@@ -129,7 +129,7 @@ func (d *Drive) do(ctx context.Context, method, u string, hdr http.Header, body 
 			req.Header[k] = v
 		}
 		hc := d.hc
-		if bulk(ctx) {
+		if bulk(ctx) || parallelHTTP(ctx) {
 			hc = d.bulk
 		}
 		resp, err := hc.Do(req)

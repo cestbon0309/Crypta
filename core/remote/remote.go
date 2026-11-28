@@ -65,6 +65,20 @@ func IsBulk(ctx context.Context) bool {
 	return bulk(ctx)
 }
 
+type parallelHTTPKey struct{}
+
+// WithParallelHTTP routes Drive requests through the HTTP/1.1 connection pool
+// so concurrent streaming/prefetch ranges each get their own TCP connection
+// without HTTP/2 head-of-line blocking, while still allowing block caching.
+func WithParallelHTTP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, parallelHTTPKey{}, true)
+}
+
+func parallelHTTP(ctx context.Context) bool {
+	p, _ := ctx.Value(parallelHTTPKey{}).(bool)
+	return p
+}
+
 type sentKey struct{}
 
 // WithSent makes UploadChunk report, while a chunk is on its way, how many

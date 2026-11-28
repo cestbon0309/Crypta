@@ -7,6 +7,7 @@ import (
 	"io"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,19 @@ type dirCache struct {
 	at    time.Time
 }
 
+type listFlight struct {
+	done  chan struct{}
+	items map[string]*Item
+	dc    *dirCache
+	err   error
+}
+
+type nonceFlight struct {
+	done  chan struct{}
+	nonce crypt.Nonce
+	err   error
+}
+
 // FS is the decrypted, path based view of the encrypted folder.
 type FS struct {
 	R remote.Remote
@@ -48,9 +62,16 @@ type FS struct {
 	dirs      map[string]*dirCache // by clean path, "" is the root
 	nonces    map[string]crypt.Nonce
 	blocks    *blockCache
+
+	listFlights    map[string]*listFlight
+	nonceFlights   map[string]*nonceFlight
+	startupFlights map[string]time.Time
 }
 
-const listTTL = 30 * time.Second
+const (
+	listTTL      = 30 * time.Second
+	listStaleMax = 10 * time.Minute
+)
 
 func New(cfg *Config) (*FS, error) {
 	c, err := crypt.New(cfg.Crypt)
@@ -74,14 +95,21 @@ func New(cfg *Config) (*FS, error) {
 		chunk = DefaultChunkSize
 	}
 	return &FS{
-		R:         r,
-		C:         c,
-		ChunkSize: chunk,
-		base:      strings.Trim(cfg.Path, "/"),
-		dirs:      map[string]*dirCache{},
-		nonces:    map[string]crypt.Nonce{},
-		blocks:    newBlockCache(maxBlockCacheBytes),
+		R:              r,
+		C:              c,
+		ChunkSize:      chunk,
+		base:           strings.Trim(cfg.Path, "/"),
+		dirs:           map[string]*dirCache{},
+		nonces:         map[string]crypt.Nonce{},
+		blocks:         newBlockCache(maxBlockCacheBytes),
+		listFlights:    map[string]*listFlight{},
+		nonceFlights:   map[string]*nonceFlight{},
+		startupFlights: map[string]time.Time{},
 	}, nil
+}
+
+func partFileKey(it *Item) string {
+	return it.id + "@" + it.ModTime.UTC().Format(time.RFC3339Nano) + "@" + strconv.FormatInt(it.encSize, 10)
 }
 
 func Clean(p string) string {
@@ -202,10 +230,24 @@ func (f *FS) list(ctx context.Context, p string, create, fresh bool) (map[string
 	}
 	f.mu.Lock()
 	items, at := dc.items, dc.at
-	f.mu.Unlock()
 	if items != nil && !fresh && time.Since(at) < listTTL {
+		f.mu.Unlock()
 		return items, dc, nil
 	}
+	// Deduplicate concurrent remote directory listings for the same path.
+	if lf := f.listFlights[p]; lf != nil && !fresh {
+		f.mu.Unlock()
+		select {
+		case <-lf.done:
+			return lf.items, lf.dc, lf.err
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	lf := &listFlight{done: make(chan struct{})}
+	f.listFlights[p] = lf
+	f.mu.Unlock()
+
 	ttlExpired := items != nil && !fresh
 	listStart := time.Now()
 	entries, err := f.R.List(ctx, dc.id)
@@ -217,6 +259,13 @@ func (f *FS) list(ctx context.Context, p string, create, fresh bool) (map[string
 			delete(f.dirs, p)
 			f.mu.Unlock()
 		}
+		f.mu.Lock()
+		if f.listFlights[p] == lf {
+			delete(f.listFlights, p)
+		}
+		f.mu.Unlock()
+		lf.err = err
+		close(lf.done)
 		return nil, nil, err
 	}
 	listMs := time.Since(listStart).Milliseconds()
@@ -268,10 +317,8 @@ func (f *FS) list(ctx context.Context, p string, create, fresh bool) (map[string
 	joinChunks(items)
 	f.mu.Lock()
 	dc.items, dc.at = items, time.Now()
-	// Another client may have replaced files or folders under the same
-	// names: drop cached headers, and cached folders whose id changed.
-	clear(f.nonces)
-	f.blocks.clear()
+	// Drop cached child folders whose id changed; file nonces and blockCache
+	// are keyed by immutable (id, ModTime, encSize) so they remain valid.
 	prefix := p + "/"
 	if p == "" {
 		prefix = ""
@@ -285,8 +332,13 @@ func (f *FS) list(ctx context.Context, p string, create, fresh bool) (map[string
 			delete(f.dirs, k)
 		}
 	}
+	if f.listFlights[p] == lf {
+		delete(f.listFlights, p)
+	}
 	f.mu.Unlock()
-	RecordTrace(ctx, "fs.list", "dir", TraceDirID(p), "fresh", fresh, "ttl_expired", ttlExpired, "entries", len(entries), "ms", listMs, "cleared_cache", true)
+	lf.items, lf.dc = items, dc
+	close(lf.done)
+	RecordTrace(ctx, "fs.list", "dir", TraceDirID(p), "fresh", fresh, "ttl_expired", ttlExpired, "entries", len(entries), "ms", listMs, "cleared_cache", false)
 	return items, dc, nil
 }
 
@@ -335,6 +387,29 @@ func (f *FS) Stat(ctx context.Context, p string) (*Item, error) {
 		return &Item{IsDir: true}, nil
 	}
 	parent, name := split(p)
+	// Stale-while-revalidate: if the parent directory is already cached and
+	// reasonably fresh (< listStaleMax), return the known item immediately so
+	// video playback never blocks 500ms on a directory refresh, and refresh
+	// silently in the background when past listTTL.
+	f.mu.Lock()
+	dc := f.dirs[parent]
+	var cached *Item
+	var stale bool
+	if dc != nil && dc.items != nil && time.Since(dc.at) < listStaleMax {
+		cached = dc.items[name]
+		stale = time.Since(dc.at) >= listTTL
+	}
+	f.mu.Unlock()
+	if cached != nil {
+		if stale {
+			go func(dir string) {
+				rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_, _, _ = f.list(rctx, dir, false, false)
+			}(parent)
+		}
+		return cached, nil
+	}
 	items, _, err := f.list(ctx, parent, false, false)
 	if err != nil {
 		return nil, err
@@ -462,7 +537,7 @@ func (f *FS) openPart(ctx context.Context, it *Item, offset, length int64, fileI
 		f:       f,
 		ctx:     ctx,
 		it:      it,
-		fileKey: it.id + "@" + it.ModTime.String(),
+		fileKey: partFileKey(it),
 		fileID:  fileID,
 		partIdx: partIdx,
 		curBlk:  offset / crypt.BlockData,
@@ -472,10 +547,11 @@ func (f *FS) openPart(ctx context.Context, it *Item, offset, length int64, fileI
 		cache:   !remote.IsBulk(ctx),
 		metrics: streamMetricsFrom(ctx),
 	}
-	// If caching is disabled (bulk downloads) or the starting block is not cached,
-	// open the remote eagerly so errors (e.g. bad header / 404) are returned from
-	// Open before HTTP headers go out.
-	if !r.cache || f.blocks.get(blockKey{r.fileKey, r.curBlk}) == nil {
+	// If caching is disabled (bulk downloads), or the starting block is neither
+	// cached nor already being fetched by an in-flight worker, open the remote
+	// eagerly so errors (e.g. bad header / 404) are returned from Open before
+	// HTTP headers go out.
+	if !r.cache || (f.blocks.get(blockKey{r.fileKey, r.curBlk}) == nil && !f.blocks.hasFlight(r.fileKey, r.curBlk)) {
 		if err := r.openRemote(); err != nil {
 			return nil, err
 		}
@@ -492,26 +568,28 @@ func plainBlockLen(fileSize, blk int64) int64 {
 }
 
 // cachedPartReader serves cached 64 KiB decrypted blocks from memory first,
-// lazily opening the remote range only on a cache miss and caching every
-// completed block as it streams. Bulk downloads bypass the cache so they do
-// not evict hot streaming blocks (such as MP4 moov atoms).
+// waits on any in-flight worker already fetching the block, and lazily opens a
+// dedicated HTTP/1.1 remote range only on a true miss. Bulk downloads bypass
+// the cache so they do not evict hot streaming blocks.
 type cachedPartReader struct {
-	f       *FS
-	ctx     context.Context
-	it      *Item
-	fileKey string
-	fileID  string
-	partIdx int
-	curBlk  int64
-	lastBlk int64
-	blkOff  int64
-	left    int64
-	cache   bool
-	metrics *StreamMetrics
+	f             *FS
+	ctx           context.Context
+	it            *Item
+	fileKey       string
+	fileID        string
+	partIdx       int
+	curBlk        int64
+	lastBlk       int64
+	remoteLastBlk int64
+	blkOff        int64
+	left          int64
+	cache         bool
+	metrics       *StreamMetrics
 
 	curBuf []byte
 	body   io.ReadCloser
 	dec    io.Reader
+	flight *rangeFlight
 }
 
 func (r *cachedPartReader) Read(p []byte) (int, error) {
@@ -522,21 +600,39 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 		if r.curBlk > r.lastBlk {
 			return 0, io.EOF
 		}
+		if r.body != nil && r.curBlk > r.remoteLastBlk {
+			r.closeRemote()
+		}
+		if r.body != nil && r.cache {
+			// If a parallel prefetcher already populated this block, switch to RAM.
+			if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
+				r.closeRemote()
+				if r.metrics != nil {
+					r.metrics.CacheHits.Add(1)
+				}
+				r.setBlock(data)
+				continue
+			}
+		}
 		if r.body == nil {
 			if r.cache {
-				if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
+				if data := r.f.blocks.waitBlock(r.ctx, r.fileKey, r.curBlk); data != nil {
 					if r.metrics != nil {
 						r.metrics.CacheHits.Add(1)
 					}
 					r.setBlock(data)
 					continue
 				}
+				if r.ctx.Err() != nil {
+					return 0, r.ctx.Err()
+				}
 			}
 			if err := r.openRemote(); err != nil {
 				return 0, err
 			}
 		}
-		want := plainBlockLen(r.it.Size, r.curBlk)
+		blk := r.curBlk
+		want := plainBlockLen(r.it.Size, blk)
 		buf := make([]byte, want)
 		if _, err := io.ReadFull(r.dec, buf); err != nil {
 			r.closeRemote()
@@ -546,7 +642,10 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 			r.metrics.CacheMisses.Add(1)
 		}
 		if r.cache {
-			r.f.blocks.put(blockKey{r.fileKey, r.curBlk}, buf)
+			r.f.blocks.put(blockKey{r.fileKey, blk}, buf)
+			if r.flight != nil {
+				r.flight.advance(blk + 1)
+			}
 		}
 		r.setBlock(buf)
 	}
@@ -571,10 +670,61 @@ func (r *cachedPartReader) setBlock(data []byte) {
 	}
 }
 
+// getNonce fetches and caches the 32-byte crypt header nonce for it,
+// deduplicating concurrent requests for the same part.
+func (f *FS) getNonce(ctx context.Context, it *Item, fileKey string) (crypt.Nonce, bool, int64, error) {
+	f.mu.Lock()
+	if n, ok := f.nonces[fileKey]; ok {
+		f.mu.Unlock()
+		return n, true, 0, nil
+	}
+	if nf := f.nonceFlights[fileKey]; nf != nil {
+		f.mu.Unlock()
+		t0 := time.Now()
+		select {
+		case <-nf.done:
+			return nf.nonce, false, time.Since(t0).Milliseconds(), nf.err
+		case <-ctx.Done():
+			return crypt.Nonce{}, false, time.Since(t0).Milliseconds(), ctx.Err()
+		}
+	}
+	nf := &nonceFlight{done: make(chan struct{})}
+	f.nonceFlights[fileKey] = nf
+	f.mu.Unlock()
+
+	t0 := time.Now()
+	rc, err := f.R.Open(ctx, it.id, 0, crypt.HeaderSize)
+	var n crypt.Nonce
+	if err == nil {
+		n, err = readNonce(rc)
+		rc.Close()
+	}
+	ms := time.Since(t0).Milliseconds()
+	f.mu.Lock()
+	if err == nil {
+		f.nonces[fileKey] = n
+	}
+	if f.nonceFlights[fileKey] == nf {
+		delete(f.nonceFlights, fileKey)
+	}
+	f.mu.Unlock()
+	nf.nonce, nf.err = n, err
+	close(nf.done)
+	return n, false, ms, err
+}
+
 func (r *cachedPartReader) openRemote() error {
 	t0 := time.Now()
 	blk := r.curBlk
-	encEnd := crypt.BlockOffset(r.lastBlk + 1)
+	remoteLast := r.lastBlk
+	if r.cache {
+		// Cap our remote range right before any already in-flight parallel range
+		// (e.g. Stream B at 4 MiB) so we never download overlapping bytes.
+		if nextStart, ok := r.f.blocks.nextFlightStart(r.fileKey, blk); ok && nextStart-1 < remoteLast {
+			remoteLast = nextStart - 1
+		}
+	}
+	encEnd := crypt.BlockOffset(remoteLast + 1)
 	if encEnd > r.it.encSize {
 		encEnd = r.it.encSize
 	}
@@ -582,31 +732,51 @@ func (r *cachedPartReader) openRemote() error {
 	nonce, have := r.f.nonces[r.fileKey]
 	r.f.mu.Unlock()
 
+	// Route cached streaming/prefetch opens through the HTTP/1.1 pool so
+	// concurrent ranges never experience HTTP/2 head-of-line blocking.
+	openCtx := r.ctx
+	if r.cache {
+		openCtx = remote.WithParallelHTTP(openCtx)
+	}
+
+	var rf *rangeFlight
+	if r.cache {
+		rf = r.f.blocks.beginFlight(r.fileKey, blk, remoteLast)
+	}
+	cleanupFlight := func() {
+		if rf != nil {
+			r.f.blocks.endFlight(rf)
+			rf = nil
+		}
+	}
+
 	var body io.ReadCloser
 	var startOff int64
 	var hdrMs, dataMs int64
 	if !have {
 		if blk == 0 {
 			startOff = 0
-			rc, err := r.f.R.Open(r.ctx, r.it.id, 0, encEnd)
+			rc, err := r.f.R.Open(openCtx, r.it.id, 0, encEnd)
 			if err != nil {
+				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
+					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
 				}
 				return err
 			}
 			n, err := readNonce(rc)
 			if err != nil {
 				rc.Close()
+				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
+					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
 				}
 				return err
 			}
 			nonce, body = n, rc
 		} else {
-			// Fetch the 32-byte crypt header and target block range concurrently
-			// so cold seeks on chunked or tail ranges take 1 RTT instead of 2.
+			// Fetch the 32-byte crypt header (deduplicated) and target block
+			// range concurrently so cold seeks take 1 RTT instead of 2.
 			type hdrRes struct {
 				nonce crypt.Nonce
 				ms    int64
@@ -614,19 +784,12 @@ func (r *cachedPartReader) openRemote() error {
 			}
 			hch := make(chan hdrRes, 1)
 			go func() {
-				ht0 := time.Now()
-				rc, err := r.f.R.Open(r.ctx, r.it.id, 0, crypt.HeaderSize)
-				if err != nil {
-					hch <- hdrRes{ms: time.Since(ht0).Milliseconds(), err: err}
-					return
-				}
-				defer rc.Close()
-				n, err := readNonce(rc)
-				hch <- hdrRes{nonce: n, ms: time.Since(ht0).Milliseconds(), err: err}
+				n, _, ms, err := r.f.getNonce(openCtx, r.it, r.fileKey)
+				hch <- hdrRes{nonce: n, ms: ms, err: err}
 			}()
 			startOff = crypt.BlockOffset(blk)
 			dt0 := time.Now()
-			rc, derr := r.f.R.Open(r.ctx, r.it.id, startOff, encEnd-startOff)
+			rc, derr := r.f.R.Open(openCtx, r.it.id, startOff, encEnd-startOff)
 			dataMs = time.Since(dt0).Milliseconds()
 			hres := <-hch
 			hdrMs = hres.ms
@@ -634,14 +797,16 @@ func (r *cachedPartReader) openRemote() error {
 				if rc != nil {
 					rc.Close()
 				}
+				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, hres.err))
+					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, hres.err))
 				}
 				return hres.err
 			}
 			if derr != nil {
+				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, derr))
+					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, derr))
 				}
 				return derr
 			}
@@ -653,9 +818,10 @@ func (r *cachedPartReader) openRemote() error {
 	} else {
 		startOff = crypt.BlockOffset(blk)
 		var err error
-		if body, err = r.f.R.Open(r.ctx, r.it.id, startOff, encEnd-startOff); err != nil {
+		if body, err = r.f.R.Open(openCtx, r.it.id, startOff, encEnd-startOff); err != nil {
+			cleanupFlight()
 			if r.cache {
-				RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd-startOff, "nonce_hit", true, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
+				RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", true, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
 			}
 			return err
 		}
@@ -666,13 +832,15 @@ func (r *cachedPartReader) openRemote() error {
 	if r.cache {
 		openMs := time.Since(t0).Milliseconds()
 		if !have && blk > 0 {
-			RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs)
+			RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs)
 		} else {
-			RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", r.lastBlk, "enc_bytes", encEnd-startOff, "nonce_hit", have, "open_ms", openMs)
+			RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", have, "open_ms", openMs)
 		}
 	}
 	r.body = body
 	r.dec = r.f.C.NewDecrypter(body, nonce, blk)
+	r.remoteLastBlk = remoteLast
+	r.flight = rf
 	return nil
 }
 
@@ -685,6 +853,10 @@ func readNonce(rc io.Reader) (crypt.Nonce, error) {
 }
 
 func (r *cachedPartReader) closeRemote() {
+	if r.flight != nil {
+		r.f.blocks.endFlight(r.flight)
+		r.flight = nil
+	}
 	if r.body != nil {
 		r.body.Close()
 		r.body = nil

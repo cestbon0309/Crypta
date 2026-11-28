@@ -208,6 +208,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var durationSeconds: Double = 0
     @Published var currentSeconds: Double = 0
     @Published var videoAspect: CGFloat = 0
+    @Published var firstFrameReady = false
     var scrubbing = false
     // VLC does not seek reliably while paused, so a seek made then is kept
     // here and applied when playback resumes.
@@ -260,13 +261,14 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         self.sid = sid
         self.openStartedAt = CFAbsoluteTimeGetCurrent()
         self.firstFrameLogged = false
+        self.firstFrameReady = false
         self.lastLoggedState = nil
         self.seekLoggedAt = nil
 
         let media = VLCMedia(url: url)
-        // Core runs a 4 MiB async read-ahead buffer over 127.0.0.1, so VLC
-        // only needs a short decode jitter cache for fast time-to-first-frame.
-        media.addOption(":network-caching=600")
+        // Core runs parallel HTTP/1.1 prefetch + 32 MiB block cache over 127.0.0.1,
+        // so VLC only needs a short 300ms decode jitter cache for fast first-frame.
+        media.addOption(":network-caching=300")
         media.addOption(":http-reconnect")
         if let info, info.splitTracks {
             media.addOption(":input-slave=\(url.absoluteString)")
@@ -278,7 +280,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         PlaybackLog.shared.record("player.open_called", sid: sid, [
             ("vlc_init_ms", "\(vlcInitMs)"),
-            ("net_cache_ms", "600"),
+            ("net_cache_ms", "300"),
             ("split", "\(info?.splitTracks ?? false)")
         ])
         vlc.media = media
@@ -397,6 +399,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             let cur = max(0, Double(vlc.time.intValue) / 1000.0)
             if !firstFrameLogged && openStartedAt > 0 {
                 firstFrameLogged = true
+                firstFrameReady = true
                 let ttff = Int(((CFAbsoluteTimeGetCurrent() - openStartedAt) * 1000).rounded())
                 let sz = vlc.videoSize
                 PlaybackLog.shared.record("player.first_frame", sid: sid, [
@@ -696,6 +699,9 @@ struct PlayerView: View {
     // Auto-hide controls & live transfer speed
     @State private var controlsHideTask: Task<Void, Never>?
     @State private var streamSpeed: Int64 = 0
+    @State private var activeSID = ""
+    @State private var activeURL: URL?
+    @State private var splitProbed = false
 
     private var showPanel: Bool { controls || !player.playing }
 
@@ -734,17 +740,25 @@ struct PlayerView: View {
         .task {
             guard let api = model.api else { return }
             let sid = PlaybackLog.shared.newSessionID()
+            activeSID = sid
+            splitProbed = false
             PlaybackLog.shared.record("player.tap", sid: sid, [
                 ("ext", PlaybackLog.shared.safeExt(item.name)),
                 ("size_bytes", "\(item.size)")
             ])
             let url = api.fileURL(item.path, sid: sid)
-            // Start playback optimistically with zero pre-flight wait.
+            activeURL = url
+            // Give 100% of startup bandwidth to VLC + core's parallel MP4 prefetcher;
+            // split-track probing runs after first frame when moov is already in RAM.
             player.open(url, sid: sid)
-            // Only MP4-family containers can have split audio/video tracks; probe in
-            // parallel (warming core's block cache) and only reopen on the rare split case.
+        }
+        .onChange(of: player.firstFrameReady) { ready in
+            guard ready, !splitProbed, let api = model.api, let url = activeURL else { return }
             let ext = (item.name as NSString).pathExtension.lowercased()
-            if item.kind == .video && ["mp4", "m4v", "mov", "3gp"].contains(ext) {
+            guard item.kind == .video && ["mp4", "m4v", "mov", "3gp"].contains(ext) else { return }
+            splitProbed = true
+            let sid = activeSID
+            Task {
                 let probeStart = CFAbsoluteTimeGetCurrent()
                 if let info = try? await api.media(item.path, sid: sid), !Task.isCancelled {
                     let ms = Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded())

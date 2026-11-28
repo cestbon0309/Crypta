@@ -47,6 +47,7 @@ type FS struct {
 	mk        sync.Mutex           // serializes folder creation
 	dirs      map[string]*dirCache // by clean path, "" is the root
 	nonces    map[string]crypt.Nonce
+	blocks    *blockCache
 }
 
 const listTTL = 30 * time.Second
@@ -72,7 +73,15 @@ func New(cfg *Config) (*FS, error) {
 	if chunk <= 0 {
 		chunk = DefaultChunkSize
 	}
-	return &FS{R: r, C: c, ChunkSize: chunk, base: strings.Trim(cfg.Path, "/"), dirs: map[string]*dirCache{}, nonces: map[string]crypt.Nonce{}}, nil
+	return &FS{
+		R:         r,
+		C:         c,
+		ChunkSize: chunk,
+		base:      strings.Trim(cfg.Path, "/"),
+		dirs:      map[string]*dirCache{},
+		nonces:    map[string]crypt.Nonce{},
+		blocks:    newBlockCache(maxBlockCacheBytes),
+	}, nil
 }
 
 func Clean(p string) string {
@@ -258,6 +267,7 @@ func (f *FS) list(ctx context.Context, p string, create, fresh bool) (map[string
 	// Another client may have replaced files or folders under the same
 	// names: drop cached headers, and cached folders whose id changed.
 	clear(f.nonces)
+	f.blocks.clear()
 	prefix := p + "/"
 	if p == "" {
 		prefix = ""
@@ -279,6 +289,7 @@ func (f *FS) invalidate(p string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	clear(f.nonces)
+	f.blocks.clear()
 	if dc := f.dirs[p]; dc != nil {
 		dc.items = nil
 	}
@@ -441,57 +452,186 @@ func (f *FS) Open(ctx context.Context, it *Item, offset, length int64) (io.ReadC
 
 // openPart is Open for one crypt file; the range lies inside it.
 func (f *FS) openPart(ctx context.Context, it *Item, offset, length int64) (io.ReadCloser, error) {
-	blk := offset / crypt.BlockData
-	lastBlk := (offset + length - 1) / crypt.BlockData
-	encEnd := crypt.BlockOffset(lastBlk + 1)
-	if encEnd > it.encSize {
-		encEnd = it.encSize
+	r := &cachedPartReader{
+		f:       f,
+		ctx:     ctx,
+		it:      it,
+		fileKey: it.id + "@" + it.ModTime.String(),
+		curBlk:  offset / crypt.BlockData,
+		lastBlk: (offset + length - 1) / crypt.BlockData,
+		blkOff:  offset % crypt.BlockData,
+		left:    length,
 	}
-	key := it.id + "@" + it.ModTime.String()
-	f.mu.Lock()
-	nonce, have := f.nonces[key]
-	f.mu.Unlock()
+	// If the starting block is not cached, open the remote eagerly so errors
+	// (e.g. bad header / 404) are returned from Open before HTTP headers go out.
+	if f.blocks.get(blockKey{r.fileKey, r.curBlk}) == nil {
+		if err := r.openRemote(); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+func plainBlockLen(fileSize, blk int64) int64 {
+	rem := fileSize - blk*crypt.BlockData
+	if rem <= 0 {
+		return 0
+	}
+	return min(rem, crypt.BlockData)
+}
+
+// cachedPartReader serves cached 64 KiB decrypted blocks from memory first,
+// lazily opening the remote range only on a cache miss and caching every
+// completed block as it streams.
+type cachedPartReader struct {
+	f       *FS
+	ctx     context.Context
+	it      *Item
+	fileKey string
+	curBlk  int64
+	lastBlk int64
+	blkOff  int64
+	left    int64
+
+	curBuf []byte
+	body   io.ReadCloser
+	dec    io.Reader
+}
+
+func (r *cachedPartReader) Read(p []byte) (int, error) {
+	if r.left <= 0 {
+		return 0, io.EOF
+	}
+	for len(r.curBuf) == 0 {
+		if r.curBlk > r.lastBlk {
+			return 0, io.EOF
+		}
+		if r.body == nil {
+			if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
+				r.setBlock(data)
+				continue
+			}
+			if err := r.openRemote(); err != nil {
+				return 0, err
+			}
+		}
+		want := plainBlockLen(r.it.Size, r.curBlk)
+		buf := make([]byte, want)
+		if _, err := io.ReadFull(r.dec, buf); err != nil {
+			r.closeRemote()
+			return 0, err
+		}
+		r.f.blocks.put(blockKey{r.fileKey, r.curBlk}, buf)
+		r.setBlock(buf)
+	}
+	n := copy(p, r.curBuf)
+	if int64(n) > r.left {
+		n = int(r.left)
+	}
+	r.curBuf = r.curBuf[n:]
+	r.left -= int64(n)
+	if r.left <= 0 {
+		r.closeRemote()
+	}
+	return n, nil
+}
+
+func (r *cachedPartReader) setBlock(data []byte) {
+	start := r.blkOff
+	r.blkOff = 0
+	r.curBlk++
+	if start < int64(len(data)) {
+		r.curBuf = data[start:]
+	}
+}
+
+func (r *cachedPartReader) openRemote() error {
+	blk := r.curBlk
+	encEnd := crypt.BlockOffset(r.lastBlk + 1)
+	if encEnd > r.it.encSize {
+		encEnd = r.it.encSize
+	}
+	r.f.mu.Lock()
+	nonce, have := r.f.nonces[r.fileKey]
+	r.f.mu.Unlock()
+
 	var body io.ReadCloser
-	var err error
 	if !have {
-		hdrLen := int64(crypt.HeaderSize)
 		if blk == 0 {
-			hdrLen = encEnd // one request for header and data
-		}
-		rc, err := f.R.Open(ctx, it.id, 0, hdrLen)
-		if err != nil {
-			return nil, err
-		}
-		hdr := make([]byte, crypt.HeaderSize)
-		if _, err := io.ReadFull(rc, hdr); err != nil {
-			rc.Close()
-			return nil, crypt.ErrBadHeader
-		}
-		if nonce, err = crypt.ParseHeader(hdr); err != nil {
-			rc.Close()
-			return nil, err
-		}
-		f.mu.Lock()
-		f.nonces[key] = nonce
-		f.mu.Unlock()
-		if blk == 0 {
-			body = rc
+			rc, err := r.f.R.Open(r.ctx, r.it.id, 0, encEnd)
+			if err != nil {
+				return err
+			}
+			n, err := readNonce(rc)
+			if err != nil {
+				rc.Close()
+				return err
+			}
+			nonce, body = n, rc
 		} else {
-			rc.Close()
+			// Fetch the 32-byte crypt header and target block range concurrently
+			// so cold seeks on chunked or tail ranges take 1 RTT instead of 2.
+			type hdrRes struct {
+				nonce crypt.Nonce
+				err   error
+			}
+			hch := make(chan hdrRes, 1)
+			go func() {
+				rc, err := r.f.R.Open(r.ctx, r.it.id, 0, crypt.HeaderSize)
+				if err != nil {
+					hch <- hdrRes{err: err}
+					return
+				}
+				defer rc.Close()
+				n, err := readNonce(rc)
+				hch <- hdrRes{nonce: n, err: err}
+			}()
+			start := crypt.BlockOffset(blk)
+			rc, derr := r.f.R.Open(r.ctx, r.it.id, start, encEnd-start)
+			hres := <-hch
+			if hres.err != nil {
+				if rc != nil {
+					rc.Close()
+				}
+				return hres.err
+			}
+			if derr != nil {
+				return derr
+			}
+			nonce, body = hres.nonce, rc
 		}
-	}
-	if body == nil {
+		r.f.mu.Lock()
+		r.f.nonces[r.fileKey] = nonce
+		r.f.mu.Unlock()
+	} else {
 		start := crypt.BlockOffset(blk)
-		if body, err = f.R.Open(ctx, it.id, start, encEnd-start); err != nil {
-			return nil, err
+		var err error
+		if body, err = r.f.R.Open(r.ctx, r.it.id, start, encEnd-start); err != nil {
+			return err
 		}
 	}
-	dec := f.C.NewDecrypter(body, nonce, blk)
-	if skip := offset - blk*crypt.BlockData; skip > 0 {
-		if _, err := io.CopyN(io.Discard, dec, skip); err != nil {
-			body.Close()
-			return nil, err
-		}
+	r.body = body
+	r.dec = r.f.C.NewDecrypter(body, nonce, blk)
+	return nil
+}
+
+func readNonce(rc io.Reader) (crypt.Nonce, error) {
+	var hdr [crypt.HeaderSize]byte
+	if _, err := io.ReadFull(rc, hdr[:]); err != nil {
+		return crypt.Nonce{}, crypt.ErrBadHeader
 	}
-	return multiCloser{io.LimitReader(dec, length), body}, nil
+	return crypt.ParseHeader(hdr[:])
+}
+
+func (r *cachedPartReader) closeRemote() {
+	if r.body != nil {
+		r.body.Close()
+		r.body = nil
+		r.dec = nil
+	}
+}
+
+func (r *cachedPartReader) Close() error {
+	r.closeRemote()
+	return nil
 }

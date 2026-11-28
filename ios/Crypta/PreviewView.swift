@@ -227,17 +227,29 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// same moment, so the audio is read over a second connection. With one,
     /// VLC reconnects on every switch between the tracks and stalls after a
     /// seek.
-    func open(_ url: URL, media info: API.Media? = nil) {
+    func open(_ url: URL, media info: API.Media? = nil, resumeAt: Double? = nil) {
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=1500")
+        // Core runs a 4 MiB async read-ahead buffer over 127.0.0.1, so VLC
+        // only needs a short decode jitter cache for fast time-to-first-frame.
+        media.addOption(":network-caching=600")
+        media.addOption(":http-reconnect")
         if let info, info.splitTracks {
             media.addOption(":input-slave=\(url.absoluteString)")
             // The first audio track of the second connection.
             media.addOption(":audio-track=\(info.audioTracks)")
         }
+        if let resumeAt, resumeAt > 0.001 {
+            pending = resumeAt
+        }
         vlc.media = media
         vlc.delegate = self
         vlc.play()
+    }
+
+    func reopenWithSplitTracks(_ url: URL, media info: API.Media) {
+        let pos = position
+        vlc.stop()
+        open(url, media: info, resumeAt: pos > 0.005 ? pos : nil)
     }
 
     func toggle() {
@@ -627,8 +639,17 @@ struct PlayerView: View {
         .statusBarHidden(item.kind == .video && !showPanel)
         .task {
             guard let api = model.api else { return }
-            let info = item.kind == .video ? try? await api.media(item.path) : nil
-            if !Task.isCancelled { player.open(api.fileURL(item.path), media: info) }
+            let url = api.fileURL(item.path)
+            // Start playback optimistically with zero pre-flight wait.
+            player.open(url)
+            // Only MP4-family containers can have split audio/video tracks; probe in
+            // parallel (warming core's block cache) and only reopen on the rare split case.
+            let ext = (item.name as NSString).pathExtension.lowercased()
+            if item.kind == .video && ["mp4", "m4v", "mov", "3gp"].contains(ext) {
+                if let info = try? await api.media(item.path), !Task.isCancelled, info.splitTracks {
+                    player.reopenWithSplitTracks(url, media: info)
+                }
+            }
         }
         .task {
             guard let api = model.api else { return }

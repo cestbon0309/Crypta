@@ -91,4 +91,45 @@ func TestStreamBytesCounter(t *testing.T) {
 	if got := streamBytes(); got != int64(len(payload)) {
 		t.Fatalf("stream bytes = %d, want %d", got, len(payload))
 	}
+
+	// Verify >512 KiB streaming path exercises prefetchReader accurately.
+	big := make([]byte, 1<<20+12345)
+	for i := range big {
+		big[i] = byte(i * 31)
+	}
+	os.WriteFile(filepath.Join(files, "big.bin"), big, 0o644)
+	tr2, err := tm.Add(engine.Transfer{Kind: engine.KindUpload, Local: "big.bin", Remote: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		done := false
+		for _, item := range tm.List() {
+			if item.ID == tr2.ID && item.State == engine.StateDone {
+				done = true
+			}
+		}
+		if done {
+			break
+		}
+	}
+	req2, _ := http.NewRequest("GET", ts.URL+"/api/file?path=big.bin", nil)
+	req2.Header.Set("Authorization", "Bearer ok")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBig, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil || len(gotBig) != len(big) {
+		t.Fatalf("big read err=%v len=%d want=%d", err, len(gotBig), len(big))
+	}
+	for i := range big {
+		if gotBig[i] != big[i] {
+			t.Fatalf("big byte mismatch at %d: %d != %d", i, gotBig[i], big[i])
+		}
+	}
+	if got := streamBytes(); got != int64(len(payload)+len(big)) {
+		t.Fatalf("total stream bytes = %d, want %d", got, len(payload)+len(big))
+	}
 }

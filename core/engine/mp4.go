@@ -15,8 +15,15 @@ const splitTracksGap = 16 << 20
 // same moment are stored far apart, and how many audio tracks it has. A
 // player then needs one stream per track: with a single one every switch
 // between the tracks is a new request.
+//
+// Probing fetches the head (256 KiB) and tail moov (up to 8 MiB) in coalesced
+// requests so every read also warms FS's block cache for the player.
 func (f *FS) SplitTracks(ctx context.Context, it *Item) (bool, int, error) {
-	return mp4SplitTracks(it.Size, func(off, n int64) ([]byte, error) {
+	const (
+		headWindow = 256 << 10
+		tailWindow = 8 << 20
+	)
+	readExact := func(off, n int64) ([]byte, error) {
 		rc, err := f.Open(ctx, it, off, n)
 		if err != nil {
 			return nil, err
@@ -25,6 +32,28 @@ func (f *FS) SplitTracks(ctx context.Context, it *Item) (bool, int, error) {
 		b := make([]byte, n)
 		_, err = io.ReadFull(rc, b)
 		return b, err
+	}
+	var head []byte
+	return mp4SplitTracks(it.Size, func(off, n int64) ([]byte, error) {
+		if off+n <= headWindow && off+n <= it.Size {
+			if head == nil {
+				var err error
+				if head, err = readExact(0, min(headWindow, it.Size)); err != nil {
+					return nil, err
+				}
+			}
+			return head[off : off+n], nil
+		}
+		// Near EOF (typical moov-at-end MP4): pull the remaining tail in one
+		// shot so both the box header and body land in FS's block cache in 1 RTT.
+		if n <= 64 && it.Size-off <= tailWindow {
+			tail, err := readExact(off, it.Size-off)
+			if err != nil {
+				return nil, err
+			}
+			return tail[:n], nil
+		}
+		return readExact(off, n)
 	})
 }
 

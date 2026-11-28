@@ -396,7 +396,9 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 		w.WriteHeader(status)
 		return
 	}
-	rc, err := fs.Open(r.Context(), it, start, length)
+	pctx, pcancel := context.WithCancel(r.Context())
+	defer pcancel()
+	rc, err := fs.Open(pctx, it, start, length)
 	if err != nil {
 		w.Header().Del("Content-Length")
 		w.Header().Del("Content-Range")
@@ -405,7 +407,87 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 	}
 	defer rc.Close()
 	w.WriteHeader(status)
-	io.Copy(countingWriter{w: w, n: &s.streamBytes}, rc)
+	var src io.Reader = rc
+	// Async read-ahead for streaming ranges (>512 KiB) keeps up to 4 MiB
+	// decrypted ahead of the player so loopback playback starts faster and
+	// rides through brief network jitter.
+	if length > 512<<10 {
+		pr := newPrefetchReader(rc, pcancel, 64<<10, 64)
+		defer pr.Close()
+		src = pr
+	}
+	io.Copy(countingWriter{w: w, n: &s.streamBytes}, src)
+}
+
+type prefetchChunk struct {
+	data []byte
+	err  error
+}
+
+type prefetchReader struct {
+	ch     chan prefetchChunk
+	cancel context.CancelFunc
+	done   chan struct{}
+	cur    []byte
+	err    error
+	closed bool
+}
+
+func newPrefetchReader(rc io.Reader, cancel context.CancelFunc, chunkSize, slots int) *prefetchReader {
+	pr := &prefetchReader{
+		ch:     make(chan prefetchChunk, slots),
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	go func() {
+		defer close(pr.ch)
+		for {
+			buf := make([]byte, chunkSize)
+			n, err := rc.Read(buf)
+			if n > 0 {
+				select {
+				case pr.ch <- prefetchChunk{data: buf[:n]}:
+				case <-pr.done:
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case pr.ch <- prefetchChunk{err: err}:
+				case <-pr.done:
+				}
+				return
+			}
+		}
+	}()
+	return pr
+}
+
+func (p *prefetchReader) Read(dst []byte) (int, error) {
+	for len(p.cur) == 0 {
+		if p.err != nil {
+			return 0, p.err
+		}
+		chunk, ok := <-p.ch
+		if !ok {
+			return 0, io.EOF
+		}
+		p.cur = chunk.data
+		if chunk.err != nil {
+			p.err = chunk.err
+		}
+	}
+	n := copy(dst, p.cur)
+	p.cur = p.cur[n:]
+	return n, nil
+}
+
+func (p *prefetchReader) Close() {
+	if !p.closed {
+		p.closed = true
+		close(p.done)
+		p.cancel()
+	}
 }
 
 type countingWriter struct {

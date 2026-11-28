@@ -206,14 +206,18 @@ func TestPrefetchStartupWarmsTailMoovAndStaleStatPreservesCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Trigger startup prefetch and read block 0 (simulating req=1).
-	fs.PrefetchStartup(ctx, it)
-	rcHead, err := fs.Open(ctx, it, 0, 64<<10)
+	// Trigger startup prefetch (shortProbe=true simulating AVPlayer's bytes=0-1)
+	// and read 2 bytes from offset 0.
+	fs.PrefetchStartup(ctx, it, true)
+	rcHead, err := fs.Open(ctx, it, 0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	io.ReadAll(rcHead)
+	gotHead, err := io.ReadAll(rcHead)
 	rcHead.Close()
+	if err != nil || !bytes.Equal(gotHead, mp4Data[:2]) {
+		t.Fatalf("head 2-byte probe mismatch: err=%v len=%d", err, len(gotHead))
+	}
 
 	// Wait briefly for tail prefetch to land in cache, then read tail moov.
 	time.Sleep(80 * time.Millisecond)

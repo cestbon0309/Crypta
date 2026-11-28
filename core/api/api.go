@@ -429,8 +429,8 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 		return
 	}
 	engine.RecordTrace(ctx, "api.file.start", "req", reqID, "file", fileID, "ext", ext, "size", it.Size, "range", fmt.Sprintf("%d..%d", start, end), "req_bytes", length, "stat_ms", statMs)
-	if start == 0 && length > 512<<10 && engine.IsMP4Name(it.Name) {
-		fs.PrefetchStartup(ctx, it)
+	if start == 0 && it.Size > 512<<10 && engine.IsMP4Name(it.Name) {
+		fs.PrefetchStartup(ctx, it, length <= 64<<10)
 	}
 	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()

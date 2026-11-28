@@ -218,7 +218,7 @@ func (d *Drive) List(ctx context.Context, parentID string) ([]Entry, error) {
 			NextPageToken string      `json:"nextPageToken"`
 			Files         []driveFile `json:"files"`
 		}
-		if err := d.json(ctx, "GET", d.base+"/drive/v3/files?"+q.Encode(), nil, &res, 200); err != nil {
+		if err := d.json(WithParallelHTTP(ctx), "GET", d.base+"/drive/v3/files?"+q.Encode(), nil, &res, 200); err != nil {
 			return nil, err
 		}
 		for _, f := range res.Files {

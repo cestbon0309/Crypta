@@ -112,13 +112,18 @@ func resolvePartSpans(it *Item, off, length int64) []partSpan {
 	return out
 }
 
-// PrefetchStartup warms an MP4 file's head continuation and tail moov in
-// parallel on independent HTTP/1.1 connections at t=0 so both fast-start and
-// tail-moov MP4s complete in ~1 Drive RTT instead of 2-3 serial RTTs.
+// PrefetchStartup warms an MP4 file's head and tail moov in parallel over
+// dedicated HTTP/1.1 connections at t=0 so both fast-start and tail-moov MP4s
+// complete in ~1 Drive RTT instead of 2-3 serial RTTs.
+//
+// When shortProbe is true (e.g. AVPlayer's initial "Range: bytes=0-1" probe),
+// it also launches a continuous head stream from block 0 so the connection
+// keeps streaming past block 0 without incurring a second RTT.
 //
 // Once block 0 arrives, it inspects the MP4 box headers and immediately
-// cancels whichever speculative branch is not needed.
-func (f *FS) PrefetchStartup(ctx context.Context, it *Item) {
+// cancels whichever speculative branch is not needed, keeping total concurrent
+// connections lean (2-3 streams) to avoid saturating mobile bandwidth.
+func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 	if f == nil || it == nil || it.IsDir || it.Size <= 512<<10 || !IsMP4Name(it.Name) {
 		return
 	}
@@ -132,7 +137,8 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item) {
 		return
 	}
 
-	// Short cooldown per file so rapid repeat probes don't spawn duplicate waves.
+	// Short cooldown per file so rapid repeat probes (e.g. AVPlayer's 0-1 then 0-65535)
+	// don't spawn duplicate waves.
 	f.mu.Lock()
 	if at, ok := f.startupFlights[part0Key]; ok && time.Since(at) < 4*time.Second {
 		f.mu.Unlock()
@@ -142,55 +148,82 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item) {
 	f.mu.Unlock()
 
 	fileID := TraceFileID(it.Path)
-	// Independent timeout context so VLC aborting its initial probe (req=1)
-	// does NOT cancel our in-flight tail moov fetch before req=2 consumes it.
+	// Independent timeout context so the player closing its initial probe
+	// does NOT cancel in-flight moov / keyframe prefetch before the next range.
 	baseCtx, baseCancel := context.WithTimeout(WithTraceSID(context.Background(), TraceSID(ctx)), 15*time.Second)
 	headCtx, headCancel := context.WithCancel(baseCtx)
 	tailCtx, tailCancel := context.WithCancel(baseCtx)
 
 	var wg sync.WaitGroup
-	launchRange := func(wctx context.Context, off, length int64) {
+	// Optional dynamic cap on the continuous head stream (in blocks) so if a
+	// tail-moov MP4 is detected, the head stream stops cleanly after ~1 MiB of
+	// initial keyframes instead of competing with the tail moov fetch.
+	var headCapMu sync.Mutex
+	headCapBlk := int64(-1)
+	setHeadCap := func(maxBlk int64) {
+		headCapMu.Lock()
+		headCapBlk = maxBlk
+		headCapMu.Unlock()
+	}
+	getHeadCap := func() int64 {
+		headCapMu.Lock()
+		defer headCapMu.Unlock()
+		return headCapBlk
+	}
+
+	launchRange := func(wctx context.Context, off, length int64, checkHeadCap bool) {
 		spans := resolvePartSpans(it, off, length)
 		for _, sp := range spans {
-			// Register rangeFlight synchronously BEFORE returning so Stream A
-			// immediately sees our start block and caps its own request range.
 			rf := f.blocks.beginFlight(sp.fileKey, sp.start, sp.end)
 			wg.Add(1)
 			go func(sp partSpan, rf *rangeFlight) {
 				defer wg.Done()
 				defer f.blocks.endFlight(rf)
-				f.prefetchSpan(wctx, fileID, sp, rf)
+				var capFn func() int64
+				if checkHeadCap {
+					capFn = getHeadCap
+				}
+				f.prefetchSpan(wctx, fileID, sp, rf, capFn)
 			}(sp, rf)
 		}
 	}
 
-	// 1. Tail window (covers tail-moov MP4s in parallel with block 0 RTT).
+	// 1. For short probes (AVPlayer's bytes=0-1), start a continuous head stream
+	// from block 0 so req=1 joins blk=0 immediately and blocks 1..N keep flowing
+	// on the exact same TCP connection with zero 2nd RTT!
+	var headEnd int64
+	if shortProbe {
+		switch {
+		case it.Size <= 8<<20:
+			headEnd = min(it.Size, 1<<20)
+		case it.Size <= 256<<20:
+			headEnd = min(it.Size, 2<<20)
+		default:
+			headEnd = min(it.Size, 10<<20+512<<10)
+		}
+		launchRange(headCtx, 0, headEnd, true)
+	}
+
+	// 2. Lean tail window (covers tail-moov MP4s in parallel with block 0 RTT
+	// without over-opening cold TLS connections or wasting bandwidth on mdat).
 	var tailStart int64
 	switch {
 	case it.Size <= 8<<20:
 		tailStart = max(int64(0), it.Size-512<<10)
-		launchRange(tailCtx, tailStart, it.Size-tailStart)
+		launchRange(tailCtx, tailStart, it.Size-tailStart, false)
 	case it.Size <= 256<<20:
-		tailStart = max(int64(0), it.Size-2<<20)
-		launchRange(tailCtx, tailStart, it.Size-tailStart)
+		tailStart = max(int64(0), it.Size-1<<20)
+		launchRange(tailCtx, tailStart, it.Size-tailStart, false)
 	default:
 		// Large MP4 (>256 MiB): split the last 8 MiB into two 4 MiB parallel
-		// HTTP/1.1 streams so a 7-8 MiB tail moov lands in ~1 RTT + 400ms.
+		// HTTP/1.1 streams (only 2 tail connections + 1 deduplicated 32B header).
 		tailStart = it.Size - 8<<20
-		launchRange(tailCtx, tailStart, 4<<20)
-		launchRange(tailCtx, tailStart+4<<20, 4<<20)
+		launchRange(tailCtx, tailStart, 4<<20, false)
+		launchRange(tailCtx, tailStart+4<<20, 4<<20, false)
 	}
 
-	// 2. Parallel head continuation (Stream B: 4..10.5 MiB) for large files.
-	// Covers 8-9 MiB fast-start moov + initial keyframes in parallel with 0..4 MiB.
-	const headSplit = int64(4 << 20)
-	const headContEnd = int64(10<<20 + 512<<10)
-	if it.Size > 16<<20 {
-		launchRange(headCtx, headSplit, min(it.Size, headContEnd)-headSplit)
-	}
-
-	// 3. Layout watcher: as soon as block 0 is decrypted by Stream A, inspect
-	// the MP4 box headers and cancel the unneeded speculative branch.
+	// 3. Layout watcher: as soon as block 0 lands, inspect the MP4 box headers
+	// and immediately trim or cancel the unneeded branch.
 	go func() {
 		defer func() {
 			wg.Wait()
@@ -198,7 +231,6 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item) {
 			tailCancel()
 			baseCancel()
 		}()
-		// Wait briefly for Stream A (req=1) to register its flight and finish blk 0.
 		var blk0 []byte
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
@@ -218,18 +250,25 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item) {
 		case "head":
 			tailCancel()
 			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "head", "moov_end", layout.moovEnd)
-			// If a huge head moov + 1.5 MiB keyframes extends past 10.5 MiB (up to 24 MiB), pull the rest.
+			// Ensure head moov + 1.5 MiB of initial keyframes are covered.
 			wantEnd := min(it.Size, layout.moovEnd+1536<<10)
-			if it.Size > 16<<20 && wantEnd > headContEnd && layout.moovEnd <= 24<<20 {
-				launchRange(headCtx, headContEnd, wantEnd-headContEnd)
+			if shortProbe && wantEnd > headEnd && layout.moovEnd <= 24<<20 {
+				launchRange(headCtx, headEnd, wantEnd-headEnd, false)
 			}
 		case "tail":
-			headCancel()
+			// Keep up to 1 MiB (blocks 0..15) of initial mdat keyframes on the
+			// head stream so once moov is parsed, playback starts at 0ms from RAM!
+			if shortProbe {
+				maxKeyframeBlk := min(int64(15), (layout.moovOff-1)/crypt.BlockData)
+				setHeadCap(maxKeyframeBlk)
+			} else {
+				headCancel()
+			}
 			moovBytes := it.Size - layout.moovOff
 			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "tail", "moov_off", layout.moovOff, "moov_bytes", moovBytes)
-			// If tail moov starts earlier than our initial speculative window (up to 24 MiB), fetch the gap.
+			// If tail moov starts earlier than our initial speculative window (e.g. 9.8 MB moov), fetch the gap.
 			if layout.moovOff < tailStart && moovBytes <= 24<<20 {
-				launchRange(tailCtx, layout.moovOff, tailStart-layout.moovOff)
+				launchRange(tailCtx, layout.moovOff, tailStart-layout.moovOff, false)
 			}
 		default:
 			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "unknown")
@@ -239,13 +278,12 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item) {
 
 // prefetchSpan streams blocks [sp.start, sp.end] of sp.part over a dedicated
 // HTTP/1.1 connection directly into f.blocks, advancing rf after each block.
-func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *rangeFlight) {
+func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *rangeFlight, capBlk func() int64) {
 	if ctx.Err() != nil {
 		return
 	}
 	t0 := time.Now()
 	openCtx := remote.WithParallelHTTP(ctx)
-	encStart := crypt.BlockOffset(sp.start)
 	encEnd := crypt.BlockOffset(sp.end + 1)
 	if encEnd > sp.part.encSize {
 		encEnd = sp.part.encSize
@@ -256,34 +294,53 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 	f.mu.Unlock()
 
 	var body io.ReadCloser
-	var hdrMs, dataMs int64
+	var encStart, hdrMs, dataMs int64
 	if !have {
-		type hdrRes struct {
-			nonce crypt.Nonce
-			ms    int64
-			err   error
-		}
-		hch := make(chan hdrRes, 1)
-		go func() {
-			n, _, ms, err := f.getNonce(openCtx, sp.part, sp.fileKey)
-			hch <- hdrRes{nonce: n, ms: ms, err: err}
-		}()
-		dt0 := time.Now()
-		rc, derr := f.R.Open(openCtx, sp.part.id, encStart, encEnd-encStart)
-		dataMs = time.Since(dt0).Milliseconds()
-		hres := <-hch
-		hdrMs = hres.ms
-		if hres.err != nil {
-			if rc != nil {
-				rc.Close()
+		if sp.start == 0 {
+			encStart = 0
+			rc, err := f.R.Open(openCtx, sp.part.id, 0, encEnd)
+			if err != nil {
+				return
 			}
-			return
+			n, err := readNonce(rc)
+			if err != nil {
+				rc.Close()
+				return
+			}
+			f.mu.Lock()
+			f.nonces[sp.fileKey] = n
+			f.mu.Unlock()
+			nonce, body = n, rc
+		} else {
+			encStart = crypt.BlockOffset(sp.start)
+			type hdrRes struct {
+				nonce crypt.Nonce
+				ms    int64
+				err   error
+			}
+			hch := make(chan hdrRes, 1)
+			go func() {
+				n, _, ms, err := f.getNonce(openCtx, sp.part, sp.fileKey)
+				hch <- hdrRes{nonce: n, ms: ms, err: err}
+			}()
+			dt0 := time.Now()
+			rc, derr := f.R.Open(openCtx, sp.part.id, encStart, encEnd-encStart)
+			dataMs = time.Since(dt0).Milliseconds()
+			hres := <-hch
+			hdrMs = hres.ms
+			if hres.err != nil {
+				if rc != nil {
+					rc.Close()
+				}
+				return
+			}
+			if derr != nil {
+				return
+			}
+			nonce, body = hres.nonce, rc
 		}
-		if derr != nil {
-			return
-		}
-		nonce, body = hres.nonce, rc
 	} else {
+		encStart = crypt.BlockOffset(sp.start)
 		var err error
 		if body, err = f.R.Open(openCtx, sp.part.id, encStart, encEnd-encStart); err != nil {
 			return
@@ -292,16 +349,21 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 	defer body.Close()
 
 	openMs := time.Since(t0).Milliseconds()
-	if !have {
+	if !have && sp.start > 0 {
 		RecordTrace(ctx, "fs.prefetch_open", "file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd-encStart, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs)
 	} else {
-		RecordTrace(ctx, "fs.prefetch_open", "file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd-encStart, "nonce_hit", true, "open_ms", openMs)
+		RecordTrace(ctx, "fs.prefetch_open", "file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd-encStart, "nonce_hit", have, "open_ms", openMs)
 	}
 
 	dec := f.C.NewDecrypter(body, nonce, sp.start)
 	for blk := sp.start; blk <= sp.end; blk++ {
 		if ctx.Err() != nil {
 			return
+		}
+		if capBlk != nil {
+			if cap := capBlk(); cap >= 0 && blk > cap {
+				return
+			}
 		}
 		want := plainBlockLen(sp.part.Size, blk)
 		buf := make([]byte, want)

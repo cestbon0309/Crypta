@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"time"
 )
 
 // splitTracksGap is how far apart the audio and the video of the same
@@ -23,6 +24,8 @@ func (f *FS) SplitTracks(ctx context.Context, it *Item) (bool, int, error) {
 		headWindow = 256 << 10
 		tailWindow = 8 << 20
 	)
+	t0 := time.Now()
+	var headMs, tailMs, tailBytes, otherReads int64
 	readExact := func(off, n int64) ([]byte, error) {
 		rc, err := f.Open(ctx, it, off, n)
 		if err != nil {
@@ -34,27 +37,43 @@ func (f *FS) SplitTracks(ctx context.Context, it *Item) (bool, int, error) {
 		return b, err
 	}
 	var head []byte
-	return mp4SplitTracks(it.Size, func(off, n int64) ([]byte, error) {
+	split, tracks, err := mp4SplitTracks(it.Size, func(off, n int64) ([]byte, error) {
 		if off+n <= headWindow && off+n <= it.Size {
 			if head == nil {
+				ht0 := time.Now()
 				var err error
 				if head, err = readExact(0, min(headWindow, it.Size)); err != nil {
+					headMs += time.Since(ht0).Milliseconds()
 					return nil, err
 				}
+				headMs += time.Since(ht0).Milliseconds()
 			}
 			return head[off : off+n], nil
 		}
 		// Near EOF (typical moov-at-end MP4): pull the remaining tail in one
 		// shot so both the box header and body land in FS's block cache in 1 RTT.
 		if n <= 64 && it.Size-off <= tailWindow {
-			tail, err := readExact(off, it.Size-off)
+			tt0 := time.Now()
+			sz := it.Size - off
+			tail, err := readExact(off, sz)
+			tailMs += time.Since(tt0).Milliseconds()
+			tailBytes += sz
 			if err != nil {
 				return nil, err
 			}
 			return tail[:n], nil
 		}
+		otherReads++
 		return readExact(off, n)
 	})
+	fileID := TraceFileID(it.Path)
+	parts := max(1, len(it.parts))
+	if err != nil {
+		RecordTrace(ctx, "mp4.probe", "file", fileID, "size", it.Size, "parts", parts, "head_ms", headMs, "tail_ms", tailMs, "tail_bytes", tailBytes, "other_reads", otherReads, "total_ms", time.Since(t0).Milliseconds(), "err", redactItemError(it, fileID, err))
+	} else {
+		RecordTrace(ctx, "mp4.probe", "file", fileID, "size", it.Size, "parts", parts, "head_ms", headMs, "tail_ms", tailMs, "tail_bytes", tailBytes, "other_reads", otherReads, "split", split, "audio", tracks, "total_ms", time.Since(t0).Milliseconds())
+	}
+	return split, tracks, err
 }
 
 func mp4SplitTracks(size int64, read func(off, n int64) ([]byte, error)) (bool, int, error) {

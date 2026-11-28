@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cestbon0309/crypta/core/engine"
 	"github.com/cestbon0309/crypta/core/remote"
@@ -47,6 +48,7 @@ type Server struct {
 	mu          sync.RWMutex
 	fs          *engine.FS
 	streamBytes atomic.Int64
+	fileReqSeq  atomic.Int64
 }
 
 func (s *Server) SetFS(fs *engine.FS) {
@@ -163,6 +165,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stream", s.Authed(func(w http.ResponseWriter, r *http.Request) {
 		JSON(w, 200, map[string]int64{"bytes": s.streamBytes.Load()})
 	}))
+	mux.HandleFunc("GET /api/debug/logs", s.Authed(func(w http.ResponseWriter, r *http.Request) {
+		entries := engine.PlaybackTrace.Entries()
+		if entries == nil {
+			entries = []engine.TraceEntry{}
+		}
+		JSON(w, 200, map[string]any{"entries": entries})
+	}))
+	mux.HandleFunc("POST /api/debug/logs/clear", s.Authed(func(w http.ResponseWriter, r *http.Request) {
+		engine.PlaybackTrace.Clear()
+		s.done(w, nil)
+	}))
 	// The thumbnail the server stored for a picture or a video; 404 without one.
 	mux.HandleFunc("GET /api/thumb", s.withFS(func(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 		it, err := fs.Stat(r.Context(), r.URL.Query().Get("path"))
@@ -195,16 +208,24 @@ func (s *Server) Handler() http.Handler {
 		JSON(w, 200, map[string]any{"queued": s.Transfers.RequestThumbs(r.Context(), fs, in.Paths)})
 	}))
 	mux.HandleFunc("GET /api/media", s.withFS(func(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
-		it, err := fs.Stat(r.Context(), r.URL.Query().Get("path"))
+		t0 := time.Now()
+		ctx := engine.WithTraceSID(r.Context(), r.URL.Query().Get("sid"))
+		rawPath := r.URL.Query().Get("path")
+		statStart := time.Now()
+		it, err := fs.Stat(ctx, rawPath)
+		statMs := time.Since(statStart).Milliseconds()
 		if err != nil {
+			engine.RecordTrace(ctx, "api.media", "file", engine.TraceFileID(rawPath), "stat_ms", statMs, "total_ms", time.Since(t0).Milliseconds(), "ok", false)
 			Fail(w, err)
 			return
 		}
-		split, audio, err := fs.SplitTracks(r.Context(), it)
+		split, audio, err := fs.SplitTracks(ctx, it)
 		if err != nil {
+			engine.RecordTrace(ctx, "api.media", "file", engine.TraceFileID(it.Path), "ext", engine.TraceExt(it.Name), "size", it.Size, "stat_ms", statMs, "total_ms", time.Since(t0).Milliseconds(), "ok", false)
 			Fail(w, err)
 			return
 		}
+		engine.RecordTrace(ctx, "api.media", "file", engine.TraceFileID(it.Path), "ext", engine.TraceExt(it.Name), "size", it.Size, "stat_ms", statMs, "total_ms", time.Since(t0).Milliseconds(), "split", split, "audio", audio, "ok", true)
 		JSON(w, 200, map[string]any{"splitTracks": split, "audioTracks": audio})
 	}))
 	mux.HandleFunc("GET /api/transfers", s.Authed(func(w http.ResponseWriter, r *http.Request) {
@@ -347,8 +368,16 @@ func (s *Server) addTransfer(w http.ResponseWriter, r *http.Request) {
 // file streams a decrypted file and honours Range requests, which is what
 // lets a video player seek without downloading the whole file.
 func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
-	it, err := fs.Stat(r.Context(), r.URL.Query().Get("path"))
+	t0 := time.Now()
+	reqID := s.fileReqSeq.Add(1)
+	ctx := engine.WithTraceSID(r.Context(), r.URL.Query().Get("sid"))
+	ctx, metrics := engine.WithStreamMetrics(ctx)
+	rawPath := r.URL.Query().Get("path")
+	statStart := time.Now()
+	it, err := fs.Stat(ctx, rawPath)
+	statMs := time.Since(statStart).Milliseconds()
 	if err != nil {
+		engine.RecordTrace(ctx, "api.file.err", "req", reqID, "file", engine.TraceFileID(rawPath), "stat_ms", statMs, "stage", "stat")
 		Fail(w, err)
 		return
 	}
@@ -356,6 +385,8 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 		Fail(w, errors.New("is a folder"))
 		return
 	}
+	fileID := engine.TraceFileID(it.Path)
+	ext := engine.TraceExt(it.Name)
 	ct := mime.TypeByExtension(strings.ToLower(path.Ext(it.Name)))
 	if ct == "" {
 		ct = "application/octet-stream"
@@ -394,12 +425,17 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	if r.Method == "HEAD" || length <= 0 {
 		w.WriteHeader(status)
+		engine.RecordTrace(ctx, "api.file.done", "req", reqID, "method", r.Method, "file", fileID, "ext", ext, "size", it.Size, "status", status, "stat_ms", statMs, "total_ms", time.Since(t0).Milliseconds())
 		return
 	}
-	pctx, pcancel := context.WithCancel(r.Context())
+	engine.RecordTrace(ctx, "api.file.start", "req", reqID, "file", fileID, "ext", ext, "size", it.Size, "range", fmt.Sprintf("%d..%d", start, end), "req_bytes", length, "stat_ms", statMs)
+	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
+	openStart := time.Now()
 	rc, err := fs.Open(pctx, it, start, length)
+	openMs := time.Since(openStart).Milliseconds()
 	if err != nil {
+		engine.RecordTrace(ctx, "api.file.err", "req", reqID, "file", fileID, "ext", ext, "range", fmt.Sprintf("%d..%d", start, end), "stat_ms", statMs, "open_ms", openMs, "stage", "open")
 		w.Header().Del("Content-Length")
 		w.Header().Del("Content-Range")
 		Fail(w, err)
@@ -408,15 +444,41 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 	defer rc.Close()
 	w.WriteHeader(status)
 	var src io.Reader = rc
+	usePrefetch := length > 512<<10
 	// Async read-ahead for streaming ranges (>512 KiB) keeps up to 4 MiB
 	// decrypted ahead of the player so loopback playback starts faster and
 	// rides through brief network jitter.
-	if length > 512<<10 {
+	if usePrefetch {
 		pr := newPrefetchReader(rc, pcancel, 64<<10, 64)
 		defer pr.Close()
 		src = pr
 	}
-	io.Copy(countingWriter{w: w, n: &s.streamBytes}, src)
+	cw := &countingWriter{w: w, n: &s.streamBytes, started: t0}
+	io.Copy(cw, src)
+	totalMs := time.Since(t0).Milliseconds()
+	speedKBps := int64(0)
+	if totalMs > 0 {
+		speedKBps = cw.sent * 1000 / totalMs / 1024
+	}
+	engine.RecordTrace(ctx, "api.file.done",
+		"req", reqID,
+		"file", fileID,
+		"ext", ext,
+		"status", status,
+		"range", fmt.Sprintf("%d..%d", start, end),
+		"req_bytes", length,
+		"sent_bytes", cw.sent,
+		"stat_ms", statMs,
+		"open_ms", openMs,
+		"first_byte_ms", cw.firstByteMs,
+		"total_ms", totalMs,
+		"speed_kbps", speedKBps,
+		"prefetch", usePrefetch,
+		"cache_hits", metrics.CacheHits.Load(),
+		"cache_misses", metrics.CacheMisses.Load(),
+		"remote_opens", metrics.RemoteOpens.Load(),
+		"client_abort", r.Context().Err() != nil,
+	)
 }
 
 type prefetchChunk struct {
@@ -491,13 +553,22 @@ func (p *prefetchReader) Close() {
 }
 
 type countingWriter struct {
-	w io.Writer
-	n *atomic.Int64
+	w           io.Writer
+	n           *atomic.Int64
+	started     time.Time
+	sent        int64
+	firstByteMs int64
+	wroteFirst  bool
 }
 
-func (c countingWriter) Write(p []byte) (int, error) {
+func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if n > 0 {
+		if !c.wroteFirst {
+			c.wroteFirst = true
+			c.firstByteMs = time.Since(c.started).Milliseconds()
+		}
+		c.sent += int64(n)
 		c.n.Add(int64(n))
 	}
 	return n, err

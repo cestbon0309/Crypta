@@ -197,7 +197,8 @@ private func formatClock(_ seconds: Double) -> String {
 }
 
 final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
-    let vlc = VLCMediaPlayer()
+    let vlc: VLCMediaPlayer
+    private let vlcInitMs: Int
     @Published var playing = false
     @Published var buffering = true
     @Published var failed = false
@@ -215,6 +216,20 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     // double-taps accumulate accurately before VLC finishes seeking.
     private var seekTargetSeconds: Double?
     private var seekTargetAt: Date = .distantPast
+    // Playback diagnostic trace state (strictly filename-free).
+    private var sid = ""
+    private var openStartedAt: CFAbsoluteTime = 0
+    private var firstFrameLogged = false
+    private var lastLoggedState: VLCMediaPlayerState?
+    private var seekLoggedAt: CFAbsoluteTime?
+    private var seekTargetLogSec: Double = 0
+
+    override init() {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        self.vlc = VLCMediaPlayer()
+        self.vlcInitMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+        super.init()
+    }
 
     var effectiveCurrentSeconds: Double {
         if let target = seekTargetSeconds, Date().timeIntervalSince(seekTargetAt) < 1.2 {
@@ -223,11 +238,31 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return currentSeconds
     }
 
+    private func stateName(_ s: VLCMediaPlayerState) -> String {
+        switch s {
+        case .stopped: return "stopped"
+        case .opening: return "opening"
+        case .buffering: return "buffering"
+        case .ended: return "ended"
+        case .error: return "error"
+        case .playing: return "playing"
+        case .paused: return "paused"
+        case .esAdded: return "esAdded"
+        @unknown default: return "state(\(s.rawValue))"
+        }
+    }
+
     /// media.splitTracks: the file keeps the audio far from the video of the
     /// same moment, so the audio is read over a second connection. With one,
     /// VLC reconnects on every switch between the tracks and stalls after a
     /// seek.
-    func open(_ url: URL, media info: API.Media? = nil, resumeAt: Double? = nil) {
+    func open(_ url: URL, sid: String = "", media info: API.Media? = nil, resumeAt: Double? = nil) {
+        self.sid = sid
+        self.openStartedAt = CFAbsoluteTimeGetCurrent()
+        self.firstFrameLogged = false
+        self.lastLoggedState = nil
+        self.seekLoggedAt = nil
+
         let media = VLCMedia(url: url)
         // Core runs a 4 MiB async read-ahead buffer over 127.0.0.1, so VLC
         // only needs a short decode jitter cache for fast time-to-first-frame.
@@ -241,6 +276,11 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if let resumeAt, resumeAt > 0.001 {
             pending = resumeAt
         }
+        PlaybackLog.shared.record("player.open_called", sid: sid, [
+            ("vlc_init_ms", "\(vlcInitMs)"),
+            ("net_cache_ms", "600"),
+            ("split", "\(info?.splitTracks ?? false)")
+        ])
         vlc.media = media
         vlc.delegate = self
         vlc.play()
@@ -248,8 +288,12 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func reopenWithSplitTracks(_ url: URL, media info: API.Media) {
         let pos = position
+        PlaybackLog.shared.record("player.reopen_split", sid: sid, [
+            ("audio_tracks", "\(info.audioTracks)"),
+            ("at_pos", String(format: "%.3f", pos))
+        ])
         vlc.stop()
-        open(url, media: info, resumeAt: pos > 0.005 ? pos : nil)
+        open(url, sid: sid, media: info, resumeAt: pos > 0.005 ? pos : nil)
     }
 
     func toggle() {
@@ -289,7 +333,13 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             seekTargetAt = Date()
             currentSeconds = sec
             elapsed = formatClock(sec)
+            seekTargetLogSec = sec
         }
+        seekLoggedAt = CFAbsoluteTimeGetCurrent()
+        PlaybackLog.shared.record("player.seek_start", sid: sid, [
+            ("pos", String(format: "%.3f", clamped)),
+            ("target_s", String(format: "%.1f", seekTargetLogSec))
+        ])
         position = clamped
         if vlc.isPlaying {
             pending = nil
@@ -299,12 +349,33 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pending = clamped
     }
 
-    func stop() { vlc.delegate = nil; vlc.stop() }
+    func stop() {
+        if openStartedAt > 0 {
+            let dur = Int(((CFAbsoluteTimeGetCurrent() - openStartedAt) * 1000).rounded())
+            PlaybackLog.shared.record("player.close", sid: sid, [
+                ("session_ms", "\(dur)"),
+                ("first_frame", "\(firstFrameLogged)")
+            ])
+            openStartedAt = 0
+        }
+        vlc.delegate = nil
+        vlc.stop()
+    }
 
     func mediaPlayerStateChanged(_ notification: Notification) {
         DispatchQueue.main.async { [self] in
+            let st = vlc.state
+            if st != lastLoggedState {
+                lastLoggedState = st
+                let dt = openStartedAt > 0 ? Int(((CFAbsoluteTimeGetCurrent() - openStartedAt) * 1000).rounded()) : 0
+                PlaybackLog.shared.record("player.vlc_state", sid: sid, [
+                    ("state", stateName(st)),
+                    ("elapsed_ms", "\(dt)"),
+                    ("is_playing", "\(vlc.isPlaying)")
+                ])
+            }
             playing = vlc.isPlaying
-            switch vlc.state {
+            switch st {
             case .error: failed = true; buffering = false
             case .opening, .buffering: buffering = !vlc.isPlaying
             default: buffering = false
@@ -323,6 +394,30 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 durationSeconds = dur
                 total = formatClock(dur)
             }
+            let cur = max(0, Double(vlc.time.intValue) / 1000.0)
+            if !firstFrameLogged && openStartedAt > 0 {
+                firstFrameLogged = true
+                let ttff = Int(((CFAbsoluteTimeGetCurrent() - openStartedAt) * 1000).rounded())
+                let sz = vlc.videoSize
+                PlaybackLog.shared.record("player.first_frame", sid: sid, [
+                    ("ttff_ms", "\(ttff)"),
+                    ("vlc_time_ms", "\(vlc.time.intValue)"),
+                    ("dur_s", String(format: "%.1f", durationSeconds)),
+                    ("video_size", "\(Int(sz.width))x\(Int(sz.height))")
+                ])
+            }
+            if let seekAt = seekLoggedAt {
+                let dtMs = Int(((CFAbsoluteTimeGetCurrent() - seekAt) * 1000).rounded())
+                let tol = max(4.0, durationSeconds * 0.03)
+                if abs(cur - seekTargetLogSec) <= tol || dtMs > 4000 {
+                    seekLoggedAt = nil
+                    PlaybackLog.shared.record("player.seek_ready", sid: sid, [
+                        ("seek_ms", "\(dtMs)"),
+                        ("cur_s", String(format: "%.1f", cur)),
+                        ("target_s", String(format: "%.1f", seekTargetLogSec))
+                    ])
+                }
+            }
             if let p = pending {
                 guard vlc.isPlaying else { return }
                 pending = nil
@@ -332,7 +427,6 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             let recentSeek = Date().timeIntervalSince(seekTargetAt) < 0.8
             if !scrubbing && !recentSeek {
                 position = Double(vlc.position)
-                let cur = max(0, Double(vlc.time.intValue) / 1000.0)
                 currentSeconds = cur
                 elapsed = formatClock(cur)
                 seekTargetSeconds = nil
@@ -639,15 +733,36 @@ struct PlayerView: View {
         .statusBarHidden(item.kind == .video && !showPanel)
         .task {
             guard let api = model.api else { return }
-            let url = api.fileURL(item.path)
+            let sid = PlaybackLog.shared.newSessionID()
+            PlaybackLog.shared.record("player.tap", sid: sid, [
+                ("ext", PlaybackLog.shared.safeExt(item.name)),
+                ("size_bytes", "\(item.size)")
+            ])
+            let url = api.fileURL(item.path, sid: sid)
             // Start playback optimistically with zero pre-flight wait.
-            player.open(url)
+            player.open(url, sid: sid)
             // Only MP4-family containers can have split audio/video tracks; probe in
             // parallel (warming core's block cache) and only reopen on the rare split case.
             let ext = (item.name as NSString).pathExtension.lowercased()
             if item.kind == .video && ["mp4", "m4v", "mov", "3gp"].contains(ext) {
-                if let info = try? await api.media(item.path), !Task.isCancelled, info.splitTracks {
-                    player.reopenWithSplitTracks(url, media: info)
+                let probeStart = CFAbsoluteTimeGetCurrent()
+                if let info = try? await api.media(item.path, sid: sid), !Task.isCancelled {
+                    let ms = Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded())
+                    PlaybackLog.shared.record("player.media_probe_done", sid: sid, [
+                        ("ms", "\(ms)"),
+                        ("split", "\(info.splitTracks)"),
+                        ("audio", "\(info.audioTracks)"),
+                        ("ok", "true")
+                    ])
+                    if info.splitTracks {
+                        player.reopenWithSplitTracks(url, media: info)
+                    }
+                } else if !Task.isCancelled {
+                    let ms = Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded())
+                    PlaybackLog.shared.record("player.media_probe_done", sid: sid, [
+                        ("ms", "\(ms)"),
+                        ("ok", "false")
+                    ])
                 }
             }
         }

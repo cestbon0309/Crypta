@@ -216,10 +216,18 @@ struct ImportView: View {
     }
 }
 
+private struct ExportFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
     @State private var confirmReset = false
     @State private var confirmUnpair = false
+    @State private var exportFile: ExportFile?
+    @State private var logNotice: String?
+    @State private var exportingLogs = false
     @AppStorage(Prefs.showThumbnails) private var showThumbnails = true
 
     var body: some View {
@@ -280,6 +288,36 @@ struct SettingsView: View {
             } footer: {
                 Text("只清除这台手机上的配置，Google Drive 里的文件不会被删除。")
             }
+            Section {
+                Button {
+                    exportPlaybackLogs(copyOnly: false)
+                } label: {
+                    HStack {
+                        Label("导出播放日志", systemImage: "square.and.arrow.up")
+                        if exportingLogs { Spacer(); ProgressView() }
+                    }
+                }
+                .disabled(exportingLogs)
+                Button {
+                    exportPlaybackLogs(copyOnly: true)
+                } label: {
+                    Label("复制播放日志", systemImage: "doc.on.doc")
+                }
+                .disabled(exportingLogs)
+                Button("清空播放日志", role: .destructive) {
+                    Task {
+                        await PlaybackLog.shared.clear(api: model.api)
+                        showLogNotice("已清空播放日志")
+                    }
+                }
+                if let logNotice {
+                    Text(logNotice).font(.footnote).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("诊断")
+            } footer: {
+                Text("记录视频播放各阶段耗时用于排查加载速度。文件名、路径和云盘 ID 已自动脱敏，日志仅保存在内存中。")
+            }
             Section("关于") {
                 LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                 Text("视频播放使用 VLCKit（LGPL 2.1）。").font(.footnote).foregroundStyle(.secondary)
@@ -296,6 +334,34 @@ struct SettingsView: View {
             Button("取消配对", role: .destructive) { Task { try? await model.configure("api/setup/unpair") } }
         } message: {
             Text("如果要让这台手机的令牌失效，请在服务器上运行 crypta revoke。")
+        }
+        .sheet(item: $exportFile) { file in
+            ActivityShareSheet(items: [file.url])
+        }
+    }
+
+    private func exportPlaybackLogs(copyOnly: Bool) {
+        exportingLogs = true
+        let backend = model.setup.demo ? "demo" : model.setup.backend
+        Task {
+            let text = await PlaybackLog.shared.exportText(api: model.api, backend: backend)
+            if copyOnly {
+                UIPasteboard.general.string = text
+                showLogNotice("已复制播放日志到剪贴板")
+            } else if let url = PlaybackLog.shared.writeExportFile(text: text) {
+                exportFile = ExportFile(url: url)
+            } else {
+                showLogNotice("生成日志文件失败")
+            }
+            exportingLogs = false
+        }
+    }
+
+    private func showLogNotice(_ msg: String) {
+        logNotice = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if logNotice == msg { logNotice = nil }
         }
     }
 }

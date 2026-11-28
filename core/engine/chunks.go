@@ -164,12 +164,14 @@ func (f *FS) invalidateID(id string) {
 
 // partsReader reads a range of a chunked file, one chunk after the other.
 type partsReader struct {
-	f     *FS
-	ctx   context.Context
-	parts []*Item
-	off   int64 // offset inside parts[0]
-	left  int64
-	cur   io.ReadCloser
+	f       *FS
+	ctx     context.Context
+	parts   []*Item
+	off     int64 // offset inside parts[0]
+	left    int64
+	fileID  string
+	partIdx int
+	cur     io.ReadCloser
 }
 
 func (p *partsReader) Read(b []byte) (int, error) {
@@ -181,11 +183,12 @@ func (p *partsReader) Read(b []byte) (int, error) {
 			for len(p.parts) > 0 && p.off >= p.parts[0].Size {
 				p.off -= p.parts[0].Size
 				p.parts = p.parts[1:]
+				p.partIdx++
 			}
 			if len(p.parts) == 0 {
 				return 0, io.ErrUnexpectedEOF
 			}
-			rc, err := p.f.openPart(p.ctx, p.parts[0], p.off, min(p.left, p.parts[0].Size-p.off))
+			rc, err := p.f.openPart(p.ctx, p.parts[0], p.off, min(p.left, p.parts[0].Size-p.off), p.fileID, p.partIdx)
 			if err != nil {
 				return 0, err
 			}

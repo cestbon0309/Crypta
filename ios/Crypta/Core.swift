@@ -97,7 +97,11 @@ struct API {
     }
 
     /// URL of a decrypted file for players that cannot send headers.
-    func fileURL(_ path: String) -> URL { url("api/file", ["path": path, "token": token]) }
+    func fileURL(_ path: String, sid: String? = nil) -> URL {
+        var q = ["path": path, "token": token]
+        if let sid, !sid.isEmpty { q["sid"] = sid }
+        return url("api/file", q)
+    }
 
     func send<T: Decodable>(_ method: String, _ path: String, query: [String: String] = [:], body: [String: Any]? = nil, timeout: TimeInterval = 60) async throws -> T {
         var req = URLRequest(url: url(path, query), timeoutInterval: timeout)
@@ -148,12 +152,27 @@ struct API {
 
     struct Media: Decodable { let splitTracks: Bool; let audioTracks: Int }
     struct StreamStats: Decodable { let bytes: Int64 }
+    struct TraceEntry: Decodable { let ts: Int64; let source: String; let line: String }
+    struct TraceLogList: Decodable { let entries: [TraceEntry] }
 
-    func media(_ path: String) async throws -> Media { try await get("api/media", ["path": path]) }
+    func media(_ path: String, sid: String? = nil) async throws -> Media {
+        var q = ["path": path]
+        if let sid, !sid.isEmpty { q["sid"] = sid }
+        return try await get("api/media", q)
+    }
 
     func streamBytes() async throws -> Int64 {
         let r: StreamStats = try await get("api/stream")
         return r.bytes
+    }
+
+    func debugLogs() async throws -> [TraceEntry] {
+        let r: TraceLogList = try await get("api/debug/logs")
+        return r.entries
+    }
+
+    func clearDebugLogs() async throws {
+        let _: Empty = try await post("api/debug/logs/clear")
     }
 
     func transfers() async throws -> [Transfer] {

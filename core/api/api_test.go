@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cestbon0309/crypta/core/crypt"
@@ -131,5 +132,81 @@ func TestStreamBytesCounter(t *testing.T) {
 	}
 	if got := streamBytes(); got != int64(len(payload)+len(big)) {
 		t.Fatalf("total stream bytes = %d, want %d", got, len(payload)+len(big))
+	}
+
+	// Verify /api/debug/logs captures sanitized playback trace without leaking filenames.
+	engine.PlaybackTrace.Clear()
+	secretName := "secret_playback_video_999.mp4"
+	os.WriteFile(filepath.Join(files, secretName), payload, 0o644)
+	tr3, err := tm.Add(engine.Transfer{Kind: engine.KindUpload, Local: secretName, Remote: "PrivateDir"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		done := false
+		for _, item := range tm.List() {
+			if item.ID == tr3.ID && item.State == engine.StateDone {
+				done = true
+			}
+		}
+		if done {
+			break
+		}
+	}
+	req3, _ := http.NewRequest("GET", ts.URL+"/api/file?path=PrivateDir/"+secretName+"&sid=cafebabe", nil)
+	req3.Header.Set("Authorization", "Bearer ok")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp3.Body)
+	resp3.Body.Close()
+
+	logReq, _ := http.NewRequest("GET", ts.URL+"/api/debug/logs", nil)
+	logReq.Header.Set("Authorization", "Bearer ok")
+	logResp, err := http.DefaultClient.Do(logReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logResp.Body.Close()
+	if logResp.StatusCode != 200 {
+		t.Fatalf("debug logs status = %d, want 200", logResp.StatusCode)
+	}
+	var logOut struct {
+		Entries []engine.TraceEntry `json:"entries"`
+	}
+	if err := json.NewDecoder(logResp.Body).Decode(&logOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(logOut.Entries) == 0 {
+		t.Fatal("expected playback trace entries")
+	}
+	var all strings.Builder
+	for _, e := range logOut.Entries {
+		all.WriteString(e.Line)
+		all.WriteByte('\n')
+	}
+	joined := all.String()
+	for _, forbidden := range []string{"secret_playback_video_999", "PrivateDir"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("debug logs leaked %q:\n%s", forbidden, joined)
+		}
+	}
+	if !strings.Contains(joined, "sid=cafebabe") || !strings.Contains(joined, "api.file.done") {
+		t.Fatalf("expected sid and api.file.done in debug logs:\n%s", joined)
+	}
+
+	clearReq, _ := http.NewRequest("POST", ts.URL+"/api/debug/logs/clear", nil)
+	clearReq.Header.Set("Authorization", "Bearer ok")
+	clearResp, err := http.DefaultClient.Do(clearReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearResp.Body.Close()
+	if clearResp.StatusCode != 200 {
+		t.Fatalf("clear debug logs status = %d, want 200", clearResp.StatusCode)
+	}
+	if len(engine.PlaybackTrace.Entries()) != 0 {
+		t.Fatalf("expected empty trace after clear")
 	}
 }

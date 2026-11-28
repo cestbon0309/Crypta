@@ -60,6 +60,11 @@ func bulk(ctx context.Context) bool {
 	return b
 }
 
+// IsBulk reports whether ctx is tagged for bulk download via WithBulk.
+func IsBulk(ctx context.Context) bool {
+	return bulk(ctx)
+}
+
 type sentKey struct{}
 
 // WithSent makes UploadChunk report, while a chunk is on its way, how many

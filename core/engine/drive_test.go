@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"testing"
@@ -60,8 +61,15 @@ func TestDriveResume(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		m.SetFS(fs)
-		go m.Run(ctx)
-		return m, fs, cancel
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.Run(ctx)
+		}()
+		return m, fs, func() {
+			cancel()
+			<-done
+		}
 	}
 
 	// First run: Drive rejects a chunk after storing half of it; the job
@@ -114,14 +122,24 @@ func TestDriveResume(t *testing.T) {
 		t.Fatal("range read differs")
 	}
 
-	// Download: interrupt, then resume with the pieces that are there.
+	// Download: interrupt once at least 10 full pieces are recorded in Have,
+	// then resume with the pieces that are there.
 	defer func(n int64) { downloadPiece = n }(downloadPiece)
 	downloadPiece = 1 << 20
 	dl, _ := m.Add(Transfer{Kind: KindDownload, Remote: "videos/movie.mkv", Local: "out/movie.mkv"})
 	for {
-		if s := waitState(t, m, dl.ID, StateRunning, StateDone, StateQueued); s.State == StateDone {
+		m.mu.Lock()
+		cur := m.items[dl.ID]
+		state := cur.State
+		pieces := 0
+		for _, b := range cur.Have {
+			pieces += bits.OnesCount8(b)
+		}
+		m.mu.Unlock()
+		if state == StateDone {
 			t.Fatal("download finished before it could be interrupted")
-		} else if s.Done > 8<<20 {
+		}
+		if pieces >= 10 {
 			break
 		}
 		time.Sleep(100 * time.Microsecond)
@@ -193,8 +211,15 @@ func TestDriveChunkedResume(t *testing.T) {
 		m.SetParallel(3)
 		ctx, cancel := context.WithCancel(context.Background())
 		m.SetFS(fs)
-		go m.Run(ctx)
-		return m, fs, cancel
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.Run(ctx)
+		}()
+		return m, fs, func() {
+			cancel()
+			<-done
+		}
 	}
 	interrupt := func(m *Manager, id string) {
 		for {

@@ -47,9 +47,16 @@ func TestBlockCacheEliminatesDuplicateRemoteReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	m.SetFS(fs)
-	go m.Run(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	tr, err := m.Add(Transfer{Kind: KindUpload, Local: "sample.bin", Remote: ""})
 	if err != nil {
@@ -122,6 +129,21 @@ func TestBlockCacheEliminatesDuplicateRemoteReads(t *testing.T) {
 	}
 	if n := cr.opens.Load(); n != 0 {
 		t.Fatalf("cached full read triggered %d remote opens, want 0", n)
+	}
+
+	// 4. Bulk downloads bypass blockCache so they do not serve from or evict streaming blocks.
+	cr.opens.Store(0)
+	rc, err = fs.Open(remote.WithBulk(ctx), it, 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(rc)
+	rc.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("bulk read mismatch: err=%v len=%d", err, len(got))
+	}
+	if n := cr.opens.Load(); n != 1 {
+		t.Fatalf("bulk read triggered %d remote opens, want 1", n)
 	}
 }
 

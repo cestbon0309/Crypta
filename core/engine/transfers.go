@@ -149,6 +149,7 @@ type Manager struct {
 	AllowPrivateURLs bool
 	// PikPak enables jobs that fetch from a PikPak account.
 	PikPak *PikPak
+	wg     sync.WaitGroup
 }
 
 func publicOnly(network, address string, _ syscall.RawConn) error {
@@ -209,6 +210,7 @@ func (m *Manager) SetFS(fs *FS) {
 }
 
 func (m *Manager) Run(ctx context.Context) {
+	defer m.wg.Wait()
 	for {
 		m.schedule(ctx)
 		select {
@@ -256,7 +258,12 @@ func (m *Manager) schedule(ctx context.Context) {
 		tctx, cancel := context.WithCancel(ctx)
 		t.cancel = cancel
 		log.Printf("file=%s transfer started kind=%s", t.ID, t.Kind)
-		go m.run(tctx, t, m.fs)
+		fs := m.fs
+		m.wg.Add(1)
+		go func(tctx context.Context, t *Transfer, fs *FS) {
+			defer m.wg.Done()
+			m.run(tctx, t, fs)
+		}(tctx, t, fs)
 	}
 	m.saveLocked(true)
 }

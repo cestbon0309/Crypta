@@ -36,9 +36,16 @@ func driveRig(t *testing.T) (*Manager, *FS, string) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	m.SetFS(fs)
-	go m.Run(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	return m, fs, files
 }
 

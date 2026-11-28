@@ -461,10 +461,12 @@ func (f *FS) openPart(ctx context.Context, it *Item, offset, length int64) (io.R
 		lastBlk: (offset + length - 1) / crypt.BlockData,
 		blkOff:  offset % crypt.BlockData,
 		left:    length,
+		cache:   !remote.IsBulk(ctx),
 	}
-	// If the starting block is not cached, open the remote eagerly so errors
-	// (e.g. bad header / 404) are returned from Open before HTTP headers go out.
-	if f.blocks.get(blockKey{r.fileKey, r.curBlk}) == nil {
+	// If caching is disabled (bulk downloads) or the starting block is not cached,
+	// open the remote eagerly so errors (e.g. bad header / 404) are returned from
+	// Open before HTTP headers go out.
+	if !r.cache || f.blocks.get(blockKey{r.fileKey, r.curBlk}) == nil {
 		if err := r.openRemote(); err != nil {
 			return nil, err
 		}
@@ -482,7 +484,8 @@ func plainBlockLen(fileSize, blk int64) int64 {
 
 // cachedPartReader serves cached 64 KiB decrypted blocks from memory first,
 // lazily opening the remote range only on a cache miss and caching every
-// completed block as it streams.
+// completed block as it streams. Bulk downloads bypass the cache so they do
+// not evict hot streaming blocks (such as MP4 moov atoms).
 type cachedPartReader struct {
 	f       *FS
 	ctx     context.Context
@@ -492,6 +495,7 @@ type cachedPartReader struct {
 	lastBlk int64
 	blkOff  int64
 	left    int64
+	cache   bool
 
 	curBuf []byte
 	body   io.ReadCloser
@@ -507,9 +511,11 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if r.body == nil {
-			if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
-				r.setBlock(data)
-				continue
+			if r.cache {
+				if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
+					r.setBlock(data)
+					continue
+				}
 			}
 			if err := r.openRemote(); err != nil {
 				return 0, err
@@ -521,7 +527,9 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 			r.closeRemote()
 			return 0, err
 		}
-		r.f.blocks.put(blockKey{r.fileKey, r.curBlk}, buf)
+		if r.cache {
+			r.f.blocks.put(blockKey{r.fileKey, r.curBlk}, buf)
+		}
 		r.setBlock(buf)
 	}
 	n := copy(p, r.curBuf)

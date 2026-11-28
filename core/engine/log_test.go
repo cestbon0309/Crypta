@@ -153,9 +153,16 @@ func TestTransferLifecycleLogsUseUUIDAndNeverLeakFilenames(t *testing.T) {
 	}
 	m.AllowPrivateURLs = true
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	m.SetFS(fsys)
-	go m.Run(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	// 1. Successful upload
 	tr1, err := m.Add(Transfer{Kind: KindUpload, Local: secretUpload, Remote: "PrivateFolder", DeleteSource: true})

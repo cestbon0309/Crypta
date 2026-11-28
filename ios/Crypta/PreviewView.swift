@@ -206,6 +206,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var total = "--:--"
     @Published var durationSeconds: Double = 0
     @Published var currentSeconds: Double = 0
+    @Published var videoAspect: CGFloat = 0
     var scrubbing = false
     // VLC does not seek reliably while paused, so a seek made then is kept
     // here and applied when playback resumes.
@@ -296,6 +297,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             case .opening, .buffering: buffering = !vlc.isPlaying
             default: buffering = false
             }
+            updateVideoAspect()
         }
     }
 
@@ -303,6 +305,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         DispatchQueue.main.async { [self] in
             buffering = false
             playing = vlc.isPlaying
+            updateVideoAspect()
             if let length = vlc.media?.length, length.intValue > 0 {
                 let dur = Double(length.intValue) / 1000.0
                 durationSeconds = dur
@@ -324,19 +327,104 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             }
         }
     }
+
+    private func updateVideoAspect() {
+        if let tracks = vlc.media?.tracksInformation as? [[AnyHashable: Any]] {
+            for track in tracks {
+                guard (track[VLCMediaTracksInformationType] as? String) == VLCMediaTracksInformationTypeVideo else { continue }
+                let w = (track[VLCMediaTracksInformationVideoWidth] as? NSNumber)?.doubleValue ?? 0
+                let h = (track[VLCMediaTracksInformationVideoHeight] as? NSNumber)?.doubleValue ?? 0
+                guard w > 0, h > 0 else { continue }
+                let orientation = (track[VLCMediaTracksInformationVideoOrientation] as? NSNumber)?.intValue ?? 0
+                // libvlc_video_orientation_t values 4..7 represent 90°/270° rotations
+                // or transpositions where display width and height are swapped.
+                let ratio = CGFloat(orientation >= 4 ? (h / w) : (w / h))
+                if abs(videoAspect - ratio) > 0.001 {
+                    videoAspect = ratio
+                }
+                return
+            }
+        }
+        let sz = vlc.videoSize
+        if sz.width > 0, sz.height > 0 {
+            let ratio = sz.width / sz.height
+            if abs(videoAspect - ratio) > 0.001 {
+                videoAspect = ratio
+            }
+        }
+    }
+}
+
+/// Hosts VLC's drawable inside an aspect-locked inner view so screen rotation
+/// scales the video proportionally without stretching across the full screen.
+private final class VLCContainerView: UIView {
+    let drawableView = UIView()
+    var aspectRatio: CGFloat = 0 {
+        didSet {
+            if abs(oldValue - aspectRatio) > 0.001 {
+                UIView.performWithoutAnimation {
+                    setNeedsLayout()
+                    layoutIfNeeded()
+                }
+            }
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        drawableView.backgroundColor = .black
+        drawableView.clipsToBounds = true
+        addSubview(drawableView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        drawableView.frame = fittedRect(in: bounds, aspect: aspectRatio)
+        for sub in drawableView.subviews {
+            sub.frame = drawableView.bounds
+            sub.layer.contentsGravity = .resizeAspect
+        }
+    }
+
+    private func fittedRect(in bounds: CGRect, aspect: CGFloat) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0, aspect > 0 else { return bounds }
+        let containerAspect = bounds.width / bounds.height
+        let width: CGFloat
+        let height: CGFloat
+        if aspect > containerAspect {
+            width = bounds.width
+            height = bounds.width / aspect
+        } else {
+            height = bounds.height
+            width = bounds.height * aspect
+        }
+        return CGRect(
+            x: (bounds.width - width) / 2,
+            y: (bounds.height - height) / 2,
+            width: width,
+            height: height
+        )
+    }
 }
 
 private struct VideoSurface: UIViewRepresentable {
     let player: Player
+    let videoAspect: CGFloat
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .black
-        player.vlc.drawable = view
-        return view
+    func makeUIView(context: Context) -> VLCContainerView {
+        let container = VLCContainerView()
+        player.vlc.drawable = container.drawableView
+        return container
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: VLCContainerView, context: Context) {
+        uiView.aspectRatio = videoAspect
+    }
 }
 
 /// Native system UISlider that preserves the platform look (including Liquid
@@ -512,7 +600,7 @@ struct PlayerView: View {
                 Image(systemName: "music.note").font(.system(size: 72)).foregroundStyle(.white.opacity(0.5))
             }
             // Fullscreen fixed canvas: toggling floating overlays never shifts the video frame.
-            VideoSurface(player: player)
+            VideoSurface(player: player, videoAspect: player.videoAspect)
                 .opacity(item.kind == .audio ? 0 : 1)
                 .ignoresSafeArea()
             gestureLayer

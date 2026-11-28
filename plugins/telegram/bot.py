@@ -35,12 +35,36 @@ REMOTE_DIR = os.environ.get("TELEGRAM_REMOTE_DIR", "Telegram")
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.environ.get("TELEGRAM_ALLOWED_USERS", "")) if x}
 URL_RE = re.compile(r"https?://\S+")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-LOCAL_MODE = os.environ.get("TELEGRAM_LOCAL_MODE") == "1"
 # The data folder of a self-hosted Bot API server, shared with this container.
 API_DIR = Path(os.environ.get("TELEGRAM_API_DIR", "/var/lib/telegram-bot-api"))
 # Where the core sees that folder, relative to its downloads folder. When set,
 # a fetched file is moved inside the folder instead of copied to the downloads.
 API_SHARE = os.environ.get("TELEGRAM_API_SHARE", "").strip("/")
+
+
+def detect_local_mode(
+    local_env: str | None = None,
+    api_base: str | None = None,
+    api_dir: Path | None = None,
+) -> bool:
+    """Resolve whether local Bot API file paths should be used.
+
+    Explicit TELEGRAM_LOCAL_MODE=1/0 always wins. When unset, auto-enable local
+    mode if TELEGRAM_API_BASE points at a self-hosted Bot API server whose
+    shared data folder is mounted into this container, preventing silent
+    file duplication and disk exhaustion in /var/lib/telegram-bot-api.
+    """
+    raw = (os.environ.get("TELEGRAM_LOCAL_MODE", "") if local_env is None else local_env).strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    base = (os.environ.get("TELEGRAM_API_BASE", "") if api_base is None else api_base).strip()
+    target_dir = API_DIR if api_dir is None else api_dir
+    return bool(base) and target_dir.is_dir()
+
+
+LOCAL_MODE = detect_local_mode()
 # Where each fetched file was moved to: the Bot API server hands the same
 # path to every message that carries the same file.
 moved: dict[Path, Path] = {}
@@ -63,6 +87,8 @@ DOWNLOAD_CONCURRENT = max(int(os.environ.get("TELEGRAM_DOWNLOAD_CONCURRENT", "1"
 LINK_CONCURRENT = max(int(os.environ.get("TELEGRAM_LINK_CONCURRENT", "3") or 3), 1)
 SEND_GAP = 0.25  # min seconds between outbound messages/edits in one chat
 EDIT_GAP = 0.5   # min seconds between non-final progress edits in one chat
+BOARD_COALESCE = 0.25  # brief delay before first batch message to collect burst arrivals
+MAX_BOARD_CHARS = 3800  # stay safely below Telegram's 4096-char message limit
 
 # job id -> (Telegram's id, size) of the files the Bot API server is fetching for us right now
 waiting: dict[str, tuple[str, int]] = {}
@@ -390,6 +416,379 @@ class Status:
             self._log_warn("could not update final status: Timed out after retries")
 
 
+def shorten_name(name: str, limit: int = 36) -> str:
+    if len(name) <= limit:
+        return name
+    head = max(limit - 12, 8)
+    return f"{name[:head]}…{name[-10:]}"
+
+
+def _phase_icon(phase: str) -> str:
+    if "上传" in phase:
+        return "⬆️"
+    if "下载" in phase:
+        return "⬇️"
+    if "转存" in phase:
+        return "📦"
+    return "🔄"
+
+
+def _compact_progress_line(done: int | None, size: int, speed: int = 0) -> str:
+    if done is None:
+        return f"共 {human(size)}" if size else "进行中"
+    if size:
+        frac = min(done / size, 1)
+        filled = int(frac * BAR)
+        line = f"{'🟩' * filled}{'⬜' * (BAR - filled)} {frac * 100:.0f}% · {human(done)} / {human(size)}"
+        if speed > 0:
+            line += f" · {human(speed)}/s"
+        return line
+    return human(done) + (f" · {human(speed)}/s" if speed > 0 else "")
+
+
+def low_disk_hint() -> str:
+    """Return a user-facing hint when staging or Bot API storage is nearly full."""
+    for path in (API_DIR, DOWNLOADS):
+        try:
+            if path.exists() and shutil.disk_usage(path).free < 256 * 1024 * 1024:
+                return "（服务器磁盘剩余空间不足，请先清理空间或确认已开启 TELEGRAM_LOCAL_MODE=1）"
+        except OSError:
+            pass
+    return ""
+
+
+class BoardEntry:
+    """Live state of one transfer tracked inside a ChatBoard."""
+
+    def __init__(self, key: str, name: str, size: int = 0) -> None:
+        self.key = key
+        self.name = name
+        self.size = size
+        self.state = "queued"  # queued | active | paused | done | failed | canceled
+        self.phase = "排队中"
+        self.done: int | None = None
+        self.speed: int = 0
+        self.shared_total: tuple[int, int, int, int] | None = None  # (count, got, total, speed)
+        self.remote: str = ""
+        self.error: str = ""
+        self.note: str = ""
+        self.follow_core = False
+        self.stage: Path | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in ("done", "failed", "canceled")
+
+
+class ChatBoard:
+    """Merges concurrent/batch transfers in one chat into a single 1Hz live message."""
+
+    def __init__(self, chat_id: int, reply_to: Message, status: Status | None = None) -> None:
+        self.chat_id = chat_id
+        self.status = status if status is not None else Status(reply_to)
+        self.entries: list[BoardEntry] = []
+        self._by_key: dict[str, BoardEntry] = {}
+        self.sealed = False
+        self._task: asyncio.Task | None = None
+        self._wake = asyncio.Event()
+
+    def add(self, key: str, name: str, size: int = 0, phase: str = "排队中") -> BoardEntry:
+        existing = self._by_key.get(key)
+        if existing is not None:
+            return existing
+        entry = BoardEntry(key, name, size=size)
+        entry.phase = phase
+        self.entries.append(entry)
+        self._by_key[key] = entry
+        if len(self.entries) == 1:
+            self.status.file_id = key
+        else:
+            self.status.file_id = None
+        self._wake.set()
+        return entry
+
+    def notify(self) -> None:
+        self._wake.set()
+
+    def ensure_running(self, create_task) -> None:
+        if self._task is None or self._task.done():
+            self._task = create_task(self.run())
+
+    def all_terminal(self) -> bool:
+        return bool(self.entries) and all(e.is_terminal for e in self.entries)
+
+    def render(self) -> str:
+        if not self.entries:
+            return "处理中…"
+        if len(self.entries) == 1:
+            e = self.entries[0]
+            if e.state == "done":
+                return f"✅ 已加密保存：/{e.remote}{e.note}"
+            if e.state == "failed":
+                return f"❌ {e.name} 失败：{e.error}{e.note}"
+            if e.state == "canceled":
+                return f"已取消：{e.name}{e.note}"
+            if e.state == "paused":
+                return f"已暂停：{e.name}"
+            if e.state == "queued":
+                return f"{e.phase}：{e.name}"
+            if e.shared_total is not None:
+                count, got, total, spd = e.shared_total
+                lines = progress(e.phase, e.name, min(got, total or got), total, spd).split("\n")
+                lines.insert(1, f"{count} 个文件同时下载，下面是合计进度")
+                return "\n".join(lines)
+            return progress(e.phase, e.name, e.done, e.size, e.speed)
+
+        active = [e for e in self.entries if e.state == "active"]
+        queued = [e for e in self.entries if e.state == "queued"]
+        paused = [e for e in self.entries if e.state == "paused"]
+        done = [e for e in self.entries if e.state == "done"]
+        failed = [e for e in self.entries if e.state == "failed"]
+        canceled = [e for e in self.entries if e.state == "canceled"]
+        total_n = len(self.entries)
+        finished_all = not active and not queued and not paused
+
+        lines: list[str] = []
+        if finished_all:
+            if not failed and not canceled:
+                lines.append(f"✅ 全部完成（共 {total_n} 个文件）")
+            else:
+                parts = [f"共 {total_n} 个"]
+                if done:
+                    parts.append(f"完成 {len(done)}")
+                if failed:
+                    parts.append(f"失败 {len(failed)}")
+                if canceled:
+                    parts.append(f"取消 {len(canceled)}")
+                lines.append(f"📦 传输结束（{' · '.join(parts)}）")
+        else:
+            parts = [f"共 {total_n} 个"]
+            if active:
+                parts.append(f"进行中 {len(active)}")
+            if queued:
+                parts.append(f"排队 {len(queued)}")
+            if paused:
+                parts.append(f"暂停 {len(paused)}")
+            if done:
+                parts.append(f"完成 {len(done)}")
+            if failed:
+                parts.append(f"失败 {len(failed)}")
+            if canceled:
+                parts.append(f"取消 {len(canceled)}")
+            lines.append(f"📦 传输进度（{' · '.join(parts)}）")
+
+        if active:
+            lines.append("")
+            shown_shared = False
+            max_active = 10
+            for e in active[:max_active]:
+                icon = _phase_icon(e.phase)
+                lines.append(f"{icon} {e.phase}：{shorten_name(e.name, 44)}")
+                if e.shared_total is not None:
+                    if not shown_shared:
+                        count, got, tot, spd = e.shared_total
+                        lines.append(f"   {count} 个同时下载：{_compact_progress_line(min(got, tot or got), tot, spd)}")
+                        shown_shared = True
+                    else:
+                        lines.append(f"   共 {human(e.size)}" if e.size else "   下载中")
+                else:
+                    lines.append(f"   {_compact_progress_line(e.done, e.size, e.speed)}")
+            if len(active) > max_active:
+                lines.append(f"… 另有 {len(active) - max_active} 个进行中")
+
+        if paused:
+            names = "、".join(shorten_name(e.name, 24) for e in paused[:3])
+            suffix = " 等" if len(paused) > 3 else ""
+            lines.append(f"\n⏸️ 已暂停（{len(paused)} 个）：{names}{suffix}")
+
+        if queued:
+            names = "、".join(shorten_name(e.name, 24) for e in queued[:3])
+            suffix = " 等" if len(queued) > 3 else ""
+            lines.append(f"\n⏳ 排队中（{len(queued)} 个）：{names}{suffix}")
+
+        if failed:
+            lines.append("")
+            max_failed = 8
+            for e in failed[:max_failed]:
+                err = (e.error or "未知错误").splitlines()[0][:80]
+                lines.append(f"❌ {shorten_name(e.name, 30)}：{err}")
+            if len(failed) > max_failed:
+                lines.append(f"❌ … 另有 {len(failed) - max_failed} 个失败")
+
+        if canceled:
+            names = "、".join(shorten_name(e.name, 24) for e in canceled[:3])
+            suffix = " 等" if len(canceled) > 3 else ""
+            lines.append(f"\n🚫 已取消（{len(canceled)} 个）：{names}{suffix}")
+
+        if done:
+            lines.append("")
+            if finished_all:
+                shown = 0
+                cur_len = sum(len(x) + 1 for x in lines)
+                for e in done:
+                    item_line = f"✅ /{e.remote or e.name}"
+                    if cur_len + len(item_line) + 40 > MAX_BOARD_CHARS:
+                        break
+                    lines.append(item_line)
+                    cur_len += len(item_line) + 1
+                    shown += 1
+                if shown < len(done):
+                    lines.append(f"✅ … 另有 {len(done) - shown} 个已加密保存")
+            elif len(done) <= 3:
+                for e in done:
+                    lines.append(f"✅ /{e.remote or e.name}")
+            else:
+                recent = "、".join(shorten_name(e.name, 22) for e in done[-3:])
+                lines.append(f"✅ 已完成 {len(done)} 个（最近：{recent}）")
+
+        notes = []
+        for e in self.entries:
+            n = e.note.strip()
+            if n and n not in notes:
+                notes.append(n)
+        if notes:
+            lines.append("")
+            lines.extend(notes)
+
+        text = "\n".join(lines)
+        if len(text) > 4000:
+            text = text[:3990].rstrip() + "\n…"
+        return text
+
+    async def _poll_core(self) -> None:
+        watching = [e for e in self.entries if e.follow_core and not e.is_terminal]
+        if not watching:
+            return
+        try:
+            jobs = (await core("GET", "/api/transfers"))["transfers"]
+        except Exception as e:  # core restarting: try again next tick
+            log.warning("core unreachable while polling %d transfers: %s", len(watching), e)
+            return
+        by_id = {j["id"]: j for j in jobs}
+        phases = {"downloading": "下载到服务器", "uploading": "加密上传"}
+        for entry in watching:
+            cur = by_id.get(entry.key)
+            if cur is None:
+                entry.state = "canceled"
+                entry.follow_core = False
+                self._cleanup_stage(entry)
+                continue
+            name = cur.get("name") or entry.name or "文件"
+            entry.name = name
+            register_sensitive(name, entry.key)
+            if cur.get("remote"):
+                register_sensitive(cur["remote"], entry.key)
+            st = cur["state"]
+            if st == "done":
+                log.info("file=%s transfer completed state=done", entry.key)
+                entry.state = "done"
+                entry.remote = cur.get("remote", "")
+                entry.follow_core = False
+                self._cleanup_stage(entry)
+            elif st == "failed":
+                log.warning("file=%s transfer completed state=failed", entry.key)
+                entry.state = "failed"
+                entry.error = cur.get("error", "")
+                entry.follow_core = False
+                self._cleanup_stage(entry)
+            elif st == "canceled":
+                log.info("file=%s transfer completed state=canceled", entry.key)
+                entry.state = "canceled"
+                entry.follow_core = False
+                self._cleanup_stage(entry)
+            elif st == "paused":
+                entry.state = "paused"
+                entry.phase = "已暂停"
+            elif st == "queued":
+                entry.state = "queued"
+                entry.phase = "排队上传"
+                entry.done = None
+                entry.speed = 0
+            else:
+                entry.state = "active"
+                entry.phase = phases.get(cur.get("phase"), "处理中")
+                entry.done = cur.get("done", 0)
+                entry.size = cur.get("size", entry.size)
+                entry.speed = cur.get("speed", 0)
+                entry.shared_total = None
+
+    @staticmethod
+    def _cleanup_stage(entry: BoardEntry) -> None:
+        if entry.stage is not None:
+            try:
+                entry.stage.rmdir()
+            except OSError:
+                pass
+            entry.stage = None
+
+    async def run(self) -> None:
+        # Briefly coalesce rapid bursts (e.g. forwarding 20 files at once) so
+        # the very first message already reflects the whole batch.
+        if BOARD_COALESCE > 0 and self.status.message is None:
+            deadline = time.monotonic() + BOARD_COALESCE
+            while not self.all_terminal():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._wake.clear()
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=rem)
+                except asyncio.TimeoutError:
+                    break
+
+        await self._poll_core()
+        if self.all_terminal():
+            self._seal()
+            await self.status.show(self.render(), final=True)
+            return
+
+        if self.status.message is None:
+            await self.status.send_initial(self.render())
+        else:
+            await self.status.show(self.render(), final=False)
+
+        while True:
+            self._wake.clear()
+            if not self.all_terminal():
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=INTERVAL)
+                except asyncio.TimeoutError:
+                    pass
+                # Even when woken by an entry completing mid-interval, avoid
+                # hammering edit_text unless the entire batch just finished.
+                if not self.all_terminal():
+                    await asyncio.sleep(0.05)
+
+            await self._poll_core()
+            if self.all_terminal():
+                self._seal()
+                await self.status.show(self.render(), final=True)
+                return
+
+            text = self.render()
+            if self.status.message is None:
+                await self.status.send_initial(text)
+            else:
+                await self.status.show(text, final=False)
+
+    def _seal(self) -> None:
+        self.sealed = True
+        if _active_boards.get(self.chat_id) is self:
+            _active_boards.pop(self.chat_id, None)
+
+
+_active_boards: dict[int, ChatBoard] = {}
+
+
+def get_chat_board(reply_to: Message, adopt_status: Status | None = None) -> ChatBoard:
+    chat_id = reply_to.chat_id
+    board = _active_boards.get(chat_id)
+    if board is None or board.sealed:
+        board = ChatBoard(chat_id, reply_to, status=adopt_status)
+        _active_boards[chat_id] = board
+    return board
+
+
 async def follow(status: Status, job: dict, note: str = "", stage: Path | None = None) -> None:
     """Keep the bot's reply up to date, once a second, until the job ends.
 
@@ -455,8 +854,8 @@ def fetched() -> int | None:
     return None if got is None else max(got - leftover, 0)
 
 
-def together(phase: str, name: str, got: int) -> str:
-    """The progress message while several files are fetched at once."""
+def shared_fetch_snapshot(got: int) -> tuple[int, int, int, int]:
+    """Aggregate (file_count, got_bytes, total_bytes, speed) across concurrent Bot API downloads."""
     now = time.monotonic()
     if now - pace["at"] >= INTERVAL:
         if pace["at"]:
@@ -464,8 +863,14 @@ def together(phase: str, name: str, got: int) -> str:
         pace["at"], pace["bytes"] = now, got
     files = dict(waiting.values())
     total = sum(files.values())
-    lines = progress(phase, name, min(got, total or got), total, pace["speed"]).split("\n")
-    lines.insert(1, f"{len(files)} 个文件同时下载，下面是合计进度")
+    return len(files), got, total, pace["speed"]
+
+
+def together(phase: str, name: str, got: int) -> str:
+    """The progress message while several files are fetched at once."""
+    count, got, total, speed = shared_fetch_snapshot(got)
+    lines = progress(phase, name, min(got, total or got), total, speed).split("\n")
+    lines.insert(1, f"{count} 个文件同时下载，下面是合计进度")
     return "\n".join(lines)
 
 
@@ -587,8 +992,10 @@ async def on_link(msg: Message, context: ContextTypes.DEFAULT_TYPE, uid: int, li
     """Fetch the file of the linked message, or every file of its album."""
     link_id = str(uuid.uuid4())
     register_sensitive(link[0], link_id)
+    has_board = (msg.chat_id in _active_boards) and not _active_boards[msg.chat_id].sealed
     status = Status(msg)
-    await status.send_initial(f"正在读取消息：{link[0]}")
+    if not has_board:
+        await status.send_initial(f"正在读取消息：{link[0]}")
     try:
         client = await account(uid)
         if not await client.is_user_authorized():
@@ -619,12 +1026,12 @@ async def on_link(msg: Message, context: ContextTypes.DEFAULT_TYPE, uid: int, li
         await status.show("找不到这条消息，或者里面没有文件（登录的账号要能看到它）。", final=True)
         return
     log.info("link=%s resolved files=%d", link_id, len(found))
+    adopt = status if status.message is not None else None
     for i, m in enumerate(found):
-        item_status = status if i == 0 else Status(msg)
-        context.application.create_task(fetch(client, m, item_status, context))
+        context.application.create_task(fetch(client, m, msg, context, adopt_status=adopt if i == 0 else None))
 
 
-async def fetch(client: TelegramClient, m, status: Status, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.DEFAULT_TYPE, adopt_status: Status | None = None) -> None:
     """Download one message's file with the account and hand it to the core."""
     name = Path(m.file.name or f"telegram-{m.chat_id}-{m.id}{m.file.ext or ''}".replace("--", "-")).name
     size = m.file.size or 0
@@ -634,16 +1041,19 @@ async def fetch(client: TelegramClient, m, status: Status, context: ContextTypes
         fallback_id = str(uuid.uuid4())
         register_sensitive(name, fallback_id)
         log.warning("file=%s failed to register telegram-link transfer: %s", fallback_id, e)
-        await status.show(f"❌ {name} 失败：{e}", final=True)
+        board = get_chat_board(msg, adopt_status=adopt_status)
+        entry = board.add(fallback_id, name, size=size)
+        entry.state = "failed"
+        entry.error = str(e)
+        board.ensure_running(context.application.create_task)
+        board.notify()
         return
     file_id = job["id"]
-    status.file_id = file_id
     register_sensitive(name, file_id)
     log.info("file=%s received kind=telegram-link size=%d", file_id, size)
-    if status.message is None:
-        context.application.create_task(status.send_initial(f"排队中：{name}"))
-    else:
-        await status.show(f"排队中：{name}")
+    board = get_chat_board(msg, adopt_status=adopt_status)
+    entry = board.add(file_id, name, size=size, phase="排队中")
+    board.ensure_running(context.application.create_task)
     # Stage under an opaque UUID path so local errors and ffmpeg logs never leak the filename.
     target_dir = DOWNLOADS / "telegram" / file_id
     target = target_dir / "file"
@@ -655,16 +1065,25 @@ async def fetch(client: TelegramClient, m, status: Status, context: ContextTypes
             cur = await core("POST", f"/api/transfers/{file_id}/progress", {"done": 0, "size": size})
             if cur["state"] == "canceled":
                 log.info("file=%s canceled kind=telegram-link", file_id)
-                await status.show(f"已取消：{name}", final=True)
+                entry.state = "canceled"
+                board.notify()
                 return
         except Exception as e:
             log.warning("file=%s progress not reported: %s", file_id, e)
+
+        entry.state = "active"
+        entry.phase = "从 Telegram 下载"
+        entry.done = 0
 
         async def watch() -> None:
             while True:
                 try:
                     cur = await core("POST", f"/api/transfers/{file_id}/progress", {"done": seen["done"], "size": size})
-                    await status.show(progress("从 Telegram 下载", name, seen["done"], size, cur.get("speed", 0)))
+                    entry.state = "active"
+                    entry.phase = "从 Telegram 下载"
+                    entry.done = seen["done"]
+                    entry.size = size
+                    entry.speed = cur.get("speed", 0)
                     if cur["state"] == "canceled":
                         seen["canceled"] = True
                         download.cancel()
@@ -689,16 +1108,26 @@ async def fetch(client: TelegramClient, m, status: Status, context: ContextTypes
             shutil.rmtree(target_dir, ignore_errors=True)
             if seen["canceled"]:
                 log.info("file=%s canceled kind=telegram-link", file_id)
-                await status.show(f"已取消：{name}", final=True)
+                entry.state = "canceled"
+                board.notify()
                 return
             log.exception("file=%s link download failed", file_id)
             try:
                 await core("POST", f"/api/transfers/{file_id}/fail", {"error": str(e)})
             except Exception:
                 pass
-            await status.show(f"❌ {name} 失败：{e}", final=True)
+            entry.state = "failed"
+            entry.error = f"{e}{low_disk_hint()}"
+            board.notify()
             return
-    await follow(status, job, "", target_dir)
+    entry.state = "queued"
+    entry.phase = "排队上传"
+    entry.done = None
+    entry.speed = 0
+    entry.size = job.get("size", size)
+    entry.stage = target_dir
+    entry.follow_core = True
+    board.notify()
 
 
 async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -716,7 +1145,6 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         name = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{msg.message_id}{ext[kind]}"
     name = Path(name).name
     size = getattr(media, "file_size", None) or 0
-    status = Status(msg)
     try:
         # Register in core FIRST (as queued) so a Telegram reply timeout can never drop a task.
         job = await core("POST", "/api/transfers", {"kind": "upload", "pending": True, "queued": True, "name": name, "remote": REMOTE_DIR, "size": size})
@@ -724,14 +1152,19 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         fallback_id = str(uuid.uuid4())
         register_sensitive(name, fallback_id)
         log.warning("file=%s failed to register media transfer: %s", fallback_id, e)
-        await status.show(f"❌ {name} 失败：{e}", final=True)
+        board = get_chat_board(msg)
+        entry = board.add(fallback_id, name, size=size)
+        entry.state = "failed"
+        entry.error = str(e)
+        board.ensure_running(context.application.create_task)
+        board.notify()
         return
     file_id = job["id"]
-    status.file_id = file_id
     register_sensitive(name, file_id)
     log.info("file=%s received kind=media size=%d", file_id, size)
-    # Send the initial status reply through the per-chat pacer without blocking task creation.
-    context.application.create_task(status.send_initial(f"排队中：{name}"))
+    board = get_chat_board(msg)
+    entry = board.add(file_id, name, size=size, phase="排队中")
+    board.ensure_running(context.application.create_task)
     # Stage under an opaque UUID path so local errors and ffmpeg logs never leak the filename.
     target_dir = DOWNLOADS / "telegram" / file_id  # message ids repeat across chats
     target = target_dir / "file"
@@ -743,10 +1176,15 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             cur = await core("POST", f"/api/transfers/{file_id}/progress", {"done": 0, "size": size})
             if cur["state"] == "canceled":
                 log.info("file=%s canceled kind=media", file_id)
-                await status.show(f"已取消：{name}", final=True)
+                entry.state = "canceled"
+                board.notify()
                 return
         except Exception as e:
             log.warning("file=%s progress not reported: %s", file_id, e)
+
+        entry.state = "active"
+        entry.phase = "从 Telegram 下载"
+        entry.done = 0
 
         if not waiting:
             leftover = temp_bytes() or 0
@@ -778,10 +1216,17 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                         if get_file_task is not None and not get_file_task.done():
                             get_file_task.cancel()
                         return
+                    entry.state = "active"
+                    entry.phase = seen["phase"]
+                    entry.size = size
                     if shared and raw is not None:
-                        await status.show(together(seen["phase"], name, max(raw - leftover, 0)))
+                        entry.shared_total = shared_fetch_snapshot(max(raw - leftover, 0))
+                        entry.done = None
+                        entry.speed = 0
                     else:
-                        await status.show(progress(seen["phase"], name, done, size, cur.get("speed", 0)))
+                        entry.shared_total = None
+                        entry.done = done
+                        entry.speed = cur.get("speed", 0)
                 except Exception as e:
                     log.warning("file=%s progress not reported: %s", file_id, e)
                 await asyncio.sleep(INTERVAL)
@@ -795,6 +1240,10 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             finally:
                 waiting.pop(file_id, None)
             size, seen["have"], seen["phase"] = tg_file.file_size or size, True, "转存到上传目录"
+            entry.size = size
+            entry.phase = "转存到上传目录"
+            entry.done = size
+            entry.shared_total = None
             local = None
             fetched_to = Path(tg_file.file_path) if LOCAL_MODE and tg_file.file_path else None
             if fetched_to is not None:
@@ -836,15 +1285,18 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             shutil.rmtree(target_dir, ignore_errors=True)
             if seen["canceled"]:
                 log.info("file=%s canceled kind=media", file_id)
-                await status.show(f"已取消：{name}", final=True)
+                entry.state = "canceled"
+                board.notify()
                 return
             log.exception("file=%s media failed", file_id)
             try:
                 await core("POST", f"/api/transfers/{file_id}/fail", {"error": str(e)})
             except Exception:
                 pass
-            hint = "（官方 Bot API 只能下载 20 MB 以内的文件；更大的文件需要自建 Bot API 服务器，见 README）" if "too big" in str(e).lower() else ""
-            await status.show(f"❌ {name} 失败：{e}{hint}", final=True)
+            hint = "（官方 Bot API 只能下载 20 MB 以内的文件；更大的文件需要自建 Bot API 服务器，见 README）" if "too big" in str(e).lower() else low_disk_hint()
+            entry.state = "failed"
+            entry.error = f"{e}{hint}"
+            board.notify()
             return
         finally:
             # The Bot API server keeps every file it fetched; ours is copied or moved by now.
@@ -854,7 +1306,15 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 except OSError as e:
                     log.warning("file=%s could not delete local Bot API file: %s", file_id, type(e).__name__)
                     note = "\n⚠️ Bot API 服务器上的原始文件没能删除（它的数据目录对机器人是只读的），请把挂载改成可写。"
-    context.application.create_task(follow(status, job, note, target_dir))
+    entry.state = "queued"
+    entry.phase = "排队上传"
+    entry.done = None
+    entry.speed = 0
+    entry.shared_total = None
+    entry.note = note
+    entry.stage = target_dir
+    entry.follow_core = True
+    board.notify()
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -875,19 +1335,25 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         fallback_id = str(uuid.uuid4())
         register_sensitive(url, fallback_id)
-        status = Status(msg)
         try:
             job = await core("POST", "/api/transfers", {"kind": "url", "url": url, "remote": REMOTE_DIR})
         except Exception as e:
             log.warning("file=%s failed to queue url transfer: %s", fallback_id, e)
-            await status.show(f"❌ 失败：{e}", final=True)
+            board = get_chat_board(msg)
+            entry = board.add(fallback_id, url)
+            entry.state = "failed"
+            entry.error = str(e)
+            board.ensure_running(context.application.create_task)
+            board.notify()
             continue
         file_id = job["id"]
-        status.file_id = file_id
         register_sensitive(url, file_id)
         log.info("file=%s queued kind=url", file_id)
-        context.application.create_task(status.send_initial(f"已加入离线下载：{url}"))
-        context.application.create_task(follow(status, job))
+        board = get_chat_board(msg)
+        entry = board.add(file_id, job.get("name") or url, phase="排队下载")
+        entry.follow_core = True
+        board.ensure_running(context.application.create_task)
+        board.notify()
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -896,6 +1362,12 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def main() -> None:
     configure_logging()
+    log.info(
+        "bot starting local_mode=%s download_concurrent=%d link_concurrent=%d",
+        LOCAL_MODE,
+        DOWNLOAD_CONCURRENT,
+        LINK_CONCURRENT,
+    )
     builder = (
         Application.builder()
         .token(TOKEN)

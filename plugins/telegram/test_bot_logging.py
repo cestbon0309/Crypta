@@ -212,6 +212,121 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
     def test_default_download_concurrency_is_one(self):
         self.assertEqual(self.bot.DOWNLOAD_CONCURRENT, 1)
 
+    def test_detect_local_mode_auto_enables_for_mounted_bot_api(self):
+        existing = Path(__file__).parent
+        missing = Path(__file__).parent / "__definitely_missing_dir__"
+        self.assertTrue(self.bot.detect_local_mode("1", "", missing))
+        self.assertFalse(self.bot.detect_local_mode("0", "http://telegram-bot-api:8081", existing))
+        self.assertTrue(self.bot.detect_local_mode("", "http://telegram-bot-api:8081", existing))
+        self.assertFalse(self.bot.detect_local_mode("", "", existing))
+        self.assertFalse(self.bot.detect_local_mode("", "http://telegram-bot-api:8081", missing))
+
+    async def test_chat_board_merges_batch_into_single_live_message(self):
+        self.bot._active_boards.clear()
+        orig_coalesce = self.bot.BOARD_COALESCE
+        orig_interval = self.bot.INTERVAL
+        orig_core = self.bot.core
+        self.bot.BOARD_COALESCE = 0.02
+        self.bot.INTERVAL = 0.05
+
+        sent_messages = []
+
+        class FakeSent:
+            def __init__(self, text):
+                self.text = text
+                self.edits = []
+
+            async def edit_text(self, text):
+                self.text = text
+                self.edits.append(text)
+
+        class FakeIncoming:
+            chat_id = 3003
+
+            async def reply_text(self, text):
+                m = FakeSent(text)
+                sent_messages.append(m)
+                return m
+
+        core_state = {
+            "f2": {"id": "f2", "name": "video_02.mp4", "state": "running", "phase": "uploading", "done": 500_000_000, "size": 1_000_000_000, "speed": 40_000_000},
+        }
+        core_calls = {"n": 0}
+
+        async def fake_core(method, path, body=None):
+            core_calls["n"] += 1
+            return {"transfers": list(core_state.values())}
+
+        self.bot.core = fake_core
+        try:
+            msg = FakeIncoming()
+            board = self.bot.get_chat_board(msg)
+            # Simulate 20 files arriving in a burst.
+            entries = [board.add(f"f{i}", f"video_{i:02d}.mp4", size=1_000_000_000) for i in range(1, 21)]
+            entries[0].state = "active"
+            entries[0].phase = "从 Telegram 下载"
+            entries[0].done = 400_000_000
+            entries[0].speed = 20_000_000
+            entries[1].state = "queued"
+            entries[1].follow_core = True
+
+            runner = asyncio.create_task(board.run())
+            await asyncio.sleep(0.08)
+
+            # All 20 files must be consolidated into ONE single message (not 20).
+            self.assertEqual(len(sent_messages), 1)
+            combined = sent_messages[0].text
+            self.assertIn("共 20 个", combined)
+            self.assertIn("video_01.mp4", combined)
+            self.assertIn("video_02.mp4", combined)
+            self.assertIn("加密上传", combined)
+            self.assertIn("排队中（18 个）", combined)
+
+            # Finish all 20 entries (19 done, 1 failed) and confirm final edit + seal.
+            core_state["f2"] = {"id": "f2", "name": "video_02.mp4", "state": "done", "remote": "Telegram/video_02.mp4"}
+            for i, e in enumerate(entries):
+                if i == 1:
+                    continue  # completed via core poll
+                if i == 19:
+                    e.state = "failed"
+                    e.error = "disk full"
+                else:
+                    e.state = "done"
+                    e.remote = f"Telegram/video_{i + 1:02d}.mp4"
+            board.notify()
+            await asyncio.wait_for(runner, timeout=2.0)
+
+            self.assertTrue(board.sealed)
+            self.assertNotIn(3003, self.bot._active_boards)
+            self.assertEqual(len(sent_messages), 1)
+            final_text = sent_messages[0].text
+            self.assertIn("完成 19", final_text)
+            self.assertIn("失败 1", final_text)
+            self.assertIn("disk full", final_text)
+            self.assertLessEqual(len(final_text), 4000)
+
+            # A subsequent batch creates a fresh ChatBoard instead of reusing the sealed one.
+            next_board = self.bot.get_chat_board(msg)
+            self.assertIsNot(next_board, board)
+        finally:
+            self.bot.BOARD_COALESCE = orig_coalesce
+            self.bot.INTERVAL = orig_interval
+            self.bot.core = orig_core
+
+    def test_chat_board_render_stays_under_telegram_limit_for_many_files(self):
+        class FakeIncoming:
+            chat_id = 4004
+
+        board = self.bot.ChatBoard(4004, FakeIncoming())
+        for i in range(60):
+            e = board.add(f"id-{i}", f"very_long_movie_filename_number_{i:03d}_1080p_x264.mp4", size=1_500_000_000)
+            e.state = "done"
+            e.remote = f"Telegram/very_long_movie_filename_number_{i:03d}_1080p_x264.mp4"
+        rendered = board.render()
+        self.assertLessEqual(len(rendered), 4000)
+        self.assertIn("全部完成（共 60 个文件）", rendered)
+        self.assertIn("另有", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,14 +30,28 @@ jobs:
       - name: Run Telegram bot tests
         run: python3 -m unittest -v plugins/telegram/test_bot_logging.py
 
-  ios:
+  build-unsigned-ipa:
     name: Build iOS IPA & Publish Release
     needs: test
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - name: Select Xcode 26 / 27
+        run: |
+          ls -d /Applications/Xcode*.app
+          XCODE=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$XCODE" ]; then
+            echo "::error::No Xcode 26 or 27 found on this runner image"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
 
-      - uses: actions/setup-go@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: core/go.mod
           cache-dependency-path: core/go.sum
@@ -48,8 +62,10 @@ jobs:
           path: ios/Frameworks/MobileVLCKit.xcframework
           key: vlckit-${{ hashFiles('scripts/fetch-vlckit.sh') }}
 
-      - name: Install xcodegen
-        run: brew install xcodegen
+      - name: Install build dependencies
+        run: |
+          brew install xcodegen
+          go install golang.org/x/mobile/cmd/gomobile@latest golang.org/x/mobile/cmd/gobind@latest
 
       - name: Set iOS version from tag
         if: github.ref_type == 'tag'
@@ -59,10 +75,34 @@ jobs:
             sed -i '' "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"${VER}\"/" ios/project.yml
           fi
 
-      - name: Build unsigned IPA
-        run: bash scripts/build-ios.sh
+      - name: Build Go core & generate Xcode project
+        run: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          bash scripts/fetch-vlckit.sh
+          (cd core && gomobile bind -target=ios,iossimulator -iosversion=16.0 -ldflags="-s -w" \
+            -o "$PWD/../ios/Frameworks/CryptaCore.xcframework" ./mobile)
+          (cd ios && xcodegen generate)
 
-      - name: Upload IPA artifact
+      - name: Archive unsigned iOS app
+        run: |
+          xcodebuild archive \
+            -project ios/Crypta.xcodeproj \
+            -scheme Crypta \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/Crypta.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned IPA
+        run: |
+          rm -rf build/Payload build/Crypta.ipa
+          mkdir -p build/Payload
+          cp -R build/Crypta.xcarchive/Products/Applications/Crypta.app build/Payload/
+          cd build && zip -qry Crypta.ipa Payload && rm -rf Payload
+
+      - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: Crypta-iOS-IPA

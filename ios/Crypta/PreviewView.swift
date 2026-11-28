@@ -1,5 +1,6 @@
 import MobileVLCKit
 import SwiftUI
+import UIKit
 
 struct PreviewView: View {
     @EnvironmentObject var model: AppModel
@@ -9,33 +10,40 @@ struct PreviewView: View {
     @State private var showPlayerControls = true
 
     var body: some View {
-        NavigationStack {
-            Group {
-                switch item.kind {
-                case .image: ImagePreview(item: item)
-                case .text: TextPreview(item: item)
-                case .video, .audio: PlayerView(item: item, controls: $showPlayerControls)
-                default: fileInfo
+        Group {
+            if item.kind == .video || item.kind == .audio {
+                PlayerView(item: item, controls: $showPlayerControls, onClose: { dismiss() }, onDownload: { download() })
+                    .overlay(alignment: .top) { toastOverlay }
+            } else {
+                NavigationStack {
+                    Group {
+                        switch item.kind {
+                        case .image: ImagePreview(item: item)
+                        case .text: TextPreview(item: item)
+                        default: fileInfo
+                        }
+                    }
+                    .navigationTitle(item.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                        ToolbarItem(placement: .primaryAction) {
+                            Button { download() } label: { Image(systemName: "arrow.down.circle") }
+                                .accessibilityLabel("下载到本机")
+                        }
+                    }
+                    .overlay(alignment: .top) { toastOverlay }
                 }
             }
-            .navigationTitle(item.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar((item.kind != .video || showPlayerControls) ? .visible : .hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { download() } label: { Image(systemName: "arrow.down.circle") }
-                        .accessibilityLabel("下载到本机")
-                }
-            }
-            .overlay(alignment: .top) {
-                if let note {
-                    Text(note).font(.footnote)
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(.thinMaterial, in: Capsule())
-                        .padding(.top, 8)
-                }
-            }
+        }
+    }
+
+    @ViewBuilder private var toastOverlay: some View {
+        if let note {
+            Text(note).font(.footnote)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(.thinMaterial, in: Capsule())
+                .padding(.top, 56)
         }
     }
 
@@ -331,59 +339,137 @@ private struct VideoSurface: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
-/// Zero-inertia precision scrubber bar: tracks touch 1:1 without spring or deceleration.
-private struct SeekBar: View {
+/// Native system UISlider that preserves the platform look (including Liquid
+/// Glass) while suppressing post-release momentum/inertia glide.
+private struct SeekBar: UIViewRepresentable {
     @Binding var value: Double
     let onScrubbing: (Bool, Double) -> Void
-    @State private var dragging = false
 
-    var body: some View {
-        GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            let clamped = min(max(value, 0), 1)
-            let fillWidth = width * clamped
-            let thumbSize: CGFloat = dragging ? 16 : 12
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.white.opacity(0.3))
-                    .frame(height: 4)
-                Capsule()
-                    .fill(.white)
-                    .frame(width: fillWidth, height: 4)
-                Circle()
-                    .fill(.white)
-                    .frame(width: thumbSize, height: thumbSize)
-                    .offset(x: min(max(fillWidth - thumbSize / 2, 0), max(width - thumbSize, 0)))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        let frac = min(max(Double(v.location.x / width), 0), 1)
-                        var tx = Transaction()
-                        tx.animation = nil
-                        withTransaction(tx) {
-                            dragging = true
-                            value = frac
-                        }
-                        onScrubbing(true, frac)
-                    }
-                    .onEnded { v in
-                        let frac = min(max(Double(v.location.x / width), 0), 1)
-                        var tx = Transaction()
-                        tx.animation = nil
-                        withTransaction(tx) {
-                            value = frac
-                            dragging = false
-                        }
-                        onScrubbing(false, frac)
-                    }
-            )
+    func makeUIView(context: Context) -> UISlider {
+        let slider = UISlider(frame: .zero)
+        slider.minimumValue = 0
+        slider.maximumValue = 1
+        slider.value = Float(min(max(value, 0), 1))
+        slider.isContinuous = true
+        slider.tintColor = .white
+        slider.minimumTrackTintColor = .white
+        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.3)
+        slider.accessibilityLabel = "进度"
+
+        slider.addTarget(context.coordinator, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
+        slider.addTarget(context.coordinator, action: #selector(Coordinator.controlEnded(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+
+        // Simultaneous zero-delay touch recognizer captures the exact physical
+        // finger-up moment before Liquid Glass fluid glide can coast onward.
+        let touch = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.touchGesture(_:)))
+        touch.minimumPressDuration = 0
+        touch.allowableMovement = .greatestFiniteMagnitude
+        touch.cancelsTouchesInView = false
+        touch.delegate = context.coordinator
+        slider.addGestureRecognizer(touch)
+        context.coordinator.slider = slider
+        return slider
+    }
+
+    func updateUIView(_ uiView: UISlider, context: Context) {
+        context.coordinator.parent = self
+        guard !context.coordinator.fingerDown, !context.coordinator.isFrozen else { return }
+        let target = Float(min(max(value, 0), 1))
+        if abs(uiView.value - target) > 0.0005 {
+            uiView.setValue(target, animated: false)
         }
-        .frame(height: 30)
-        .accessibilityLabel("进度")
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: SeekBar
+        weak var slider: UISlider?
+        var fingerDown = false
+        private var didChangeDuringTouch = false
+        private var lastFingerValue: Float = 0
+        private var frozenValue: Float = 0
+        private var freezeUntil: Date = .distantPast
+
+        var isFrozen: Bool { Date() < freezeUntil }
+
+        init(_ parent: SeekBar) {
+            self.parent = parent
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        private func valueForLocation(_ x: CGFloat, in slider: UISlider) -> Float {
+            let track = slider.trackRect(forBounds: slider.bounds)
+            guard track.width > 0 else { return slider.value }
+            let frac = (x - track.minX) / track.width
+            return Float(min(max(frac, 0), 1))
+        }
+
+        @objc func touchGesture(_ gr: UILongPressGestureRecognizer) {
+            guard let slider else { return }
+            switch gr.state {
+            case .began:
+                fingerDown = true
+                didChangeDuringTouch = false
+                freezeUntil = .distantPast
+                lastFingerValue = slider.value
+                parent.onScrubbing(true, Double(slider.value))
+            case .changed:
+                guard fingerDown else { return }
+                lastFingerValue = slider.value
+            case .ended, .cancelled, .failed:
+                guard fingerDown else { return }
+                let finalVal = didChangeDuringTouch ? lastFingerValue : valueForLocation(gr.location(in: slider).x, in: slider)
+                finishDrag(slider, at: finalVal)
+            default:
+                break
+            }
+        }
+
+        @objc func valueChanged(_ sender: UISlider) {
+            if !fingerDown {
+                // Reject trailing post-release momentum ticks from Liquid Glass.
+                if isFrozen {
+                    sender.setValue(frozenValue, animated: false)
+                }
+                return
+            }
+            didChangeDuringTouch = true
+            lastFingerValue = sender.value
+            let v = Double(sender.value)
+            var tx = Transaction()
+            tx.animation = nil
+            withTransaction(tx) {
+                parent.value = v
+            }
+            parent.onScrubbing(true, v)
+        }
+
+        @objc func controlEnded(_ sender: UISlider) {
+            if fingerDown {
+                finishDrag(sender, at: didChangeDuringTouch ? lastFingerValue : sender.value)
+            } else if isFrozen {
+                sender.setValue(frozenValue, animated: false)
+            }
+        }
+
+        private func finishDrag(_ slider: UISlider, at val: Float) {
+            fingerDown = false
+            frozenValue = min(max(val, 0), 1)
+            freezeUntil = Date().addingTimeInterval(0.45)
+            slider.layer.removeAllAnimations()
+            slider.setValue(frozenValue, animated: false)
+            let v = Double(frozenValue)
+            var tx = Transaction()
+            tx.animation = nil
+            withTransaction(tx) {
+                parent.value = v
+            }
+            parent.onScrubbing(false, v)
+        }
     }
 }
 
@@ -394,6 +480,8 @@ struct PlayerView: View {
     @EnvironmentObject var model: AppModel
     let item: Item
     @Binding var controls: Bool
+    let onClose: () -> Void
+    let onDownload: () -> Void
     @StateObject private var player = Player()
 
     // Horizontal swipe-to-seek state
@@ -423,10 +511,12 @@ struct PlayerView: View {
             if item.kind == .audio {
                 Image(systemName: "music.note").font(.system(size: 72)).foregroundStyle(.white.opacity(0.5))
             }
+            // Fullscreen fixed canvas: toggling floating overlays never shifts the video frame.
             VideoSurface(player: player)
                 .opacity(item.kind == .audio ? 0 : 1)
-                .ignoresSafeArea(edges: .horizontal)
+                .ignoresSafeArea()
             gestureLayer
+                .ignoresSafeArea()
             if isHorizontalSeeking {
                 dragSeekHUD
             } else if let side = skipSide, skipAccumulated != 0 {
@@ -438,13 +528,15 @@ struct PlayerView: View {
                 ProgressView().tint(.white).scaleEffect(1.3)
             }
             if showPanel {
-                VStack {
+                VStack(spacing: 0) {
+                    topBar
                     Spacer()
                     panel
                 }
                 .transition(.opacity)
             }
         }
+        .statusBarHidden(item.kind == .video && !showPanel)
         .task {
             guard let api = model.api else { return }
             let info = item.kind == .video ? try? await api.media(item.path) : nil
@@ -692,6 +784,24 @@ struct PlayerView: View {
         .allowsHitTesting(false)
     }
 
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            Button("关闭") { onClose() }
+                .font(.body)
+            Text(item.name)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity)
+            Button { onDownload() } label: { Image(systemName: "arrow.down.circle").font(.title3) }
+                .accessibilityLabel("下载到本机")
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(.black.opacity(0.55), ignoresSafeAreaEdges: .top)
+    }
+
     private var panel: some View {
         VStack(spacing: 6) {
             SeekBar(value: $player.position) { editing, frac in
@@ -706,6 +816,7 @@ struct PlayerView: View {
                     scheduleControlsAutoHide()
                 }
             }
+            .frame(height: 32)
             HStack {
                 Text(player.elapsed).monospacedDigit()
                 Spacer()
@@ -748,6 +859,6 @@ struct PlayerView: View {
         .foregroundStyle(.white)
         .tint(.white)
         .padding(.horizontal, 20).padding(.vertical, 12)
-        .background(.black.opacity(0.55))
+        .background(.black.opacity(0.55), ignoresSafeAreaEdges: .bottom)
     }
 }

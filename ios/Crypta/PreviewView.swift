@@ -1017,136 +1017,157 @@ private struct VideoSurface: UIViewRepresentable {
     }
 }
 
+/// Hosts a native UISlider for platform styling (including Liquid Glass) while
+/// handling touches directly on the container view so UIKit's internal fluid
+/// slider physics never sees flick velocity or launches post-release inertia.
+private final class SeekBarHostView: UIView {
+    let slider = UISlider(frame: .zero)
+    var onValueChanged: ((Double) -> Void)?
+    var onScrubbing: ((Bool, Double) -> Void)?
+    private(set) var isTrackingTouch = false
+    private var lastValue: Float = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = false
+
+        slider.minimumValue = 0
+        slider.maximumValue = 1
+        slider.isContinuous = true
+        slider.isUserInteractionEnabled = false
+        slider.isAccessibilityElement = false
+        slider.tintColor = .white
+        slider.minimumTrackTintColor = .white
+        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.3)
+        addSubview(slider)
+
+        isAccessibilityElement = true
+        accessibilityLabel = "进度"
+        accessibilityTraits = .adjustable
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: CGSize {
+        slider.intrinsicContentSize
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        slider.frame = bounds
+    }
+
+    func setDisplayedValue(_ value: Float) {
+        let clamped = min(max(value, 0), 1)
+        if abs(slider.value - clamped) > 0.0005 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            UIView.performWithoutAnimation {
+                slider.setValue(clamped, animated: false)
+            }
+            CATransaction.commit()
+        }
+        accessibilityValue = "\(Int((clamped * 100).rounded()))%"
+    }
+
+    private func valueForLocation(_ x: CGFloat) -> Float {
+        let track = slider.trackRect(forBounds: slider.bounds)
+        let minX = slider.thumbRect(forBounds: slider.bounds, trackRect: track, value: 0).midX
+        let maxX = slider.thumbRect(forBounds: slider.bounds, trackRect: track, value: 1).midX
+        let frac: CGFloat
+        if maxX > minX {
+            frac = (x - minX) / (maxX - minX)
+        } else if track.width > 0 {
+            frac = (x - track.minX) / track.width
+        } else {
+            return slider.value
+        }
+        return Float(min(max(frac, 0), 1))
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = touches.first else { return }
+        isTrackingTouch = true
+        let v = valueForLocation(touch.location(in: slider).x)
+        lastValue = v
+        setDisplayedValue(v)
+        onValueChanged?(Double(v))
+        onScrubbing?(true, Double(v))
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard isTrackingTouch, let touch = touches.first else { return }
+        let v = valueForLocation(touch.location(in: slider).x)
+        lastValue = v
+        setDisplayedValue(v)
+        onValueChanged?(Double(v))
+        onScrubbing?(true, Double(v))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finishTracking()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finishTracking()
+    }
+
+    private func finishTracking() {
+        guard isTrackingTouch else { return }
+        isTrackingTouch = false
+        let v = min(max(lastValue, 0), 1)
+        setDisplayedValue(v)
+        onValueChanged?(Double(v))
+        onScrubbing?(false, Double(v))
+    }
+
+    override func accessibilityIncrement() {
+        let v = min(slider.value + 0.05, 1)
+        lastValue = v
+        setDisplayedValue(v)
+        onValueChanged?(Double(v))
+        onScrubbing?(false, Double(v))
+    }
+
+    override func accessibilityDecrement() {
+        let v = max(slider.value - 0.05, 0)
+        lastValue = v
+        setDisplayedValue(v)
+        onValueChanged?(Double(v))
+        onScrubbing?(false, Double(v))
+    }
+}
+
 /// Native system UISlider that preserves the platform look (including Liquid
-/// Glass) while suppressing post-release momentum/inertia glide.
+/// Glass) with exact 1:1 finger tracking and zero post-release momentum flash.
 private struct SeekBar: UIViewRepresentable {
     @Binding var value: Double
     let onScrubbing: (Bool, Double) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeUIView(context: Context) -> UISlider {
-        let slider = UISlider(frame: .zero)
-        slider.minimumValue = 0
-        slider.maximumValue = 1
-        slider.value = Float(min(max(value, 0), 1))
-        slider.isContinuous = true
-        slider.tintColor = .white
-        slider.minimumTrackTintColor = .white
-        slider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.3)
-        slider.accessibilityLabel = "进度"
-
-        slider.addTarget(context.coordinator, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
-        slider.addTarget(context.coordinator, action: #selector(Coordinator.controlEnded(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-
-        // Simultaneous zero-delay touch recognizer captures the exact physical
-        // finger-up moment before Liquid Glass fluid glide can coast onward.
-        let touch = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.touchGesture(_:)))
-        touch.minimumPressDuration = 0
-        touch.allowableMovement = .greatestFiniteMagnitude
-        touch.cancelsTouchesInView = false
-        touch.delegate = context.coordinator
-        slider.addGestureRecognizer(touch)
-        context.coordinator.slider = slider
-        return slider
+    func makeUIView(context: Context) -> SeekBarHostView {
+        let host = SeekBarHostView(frame: .zero)
+        host.setDisplayedValue(Float(min(max(value, 0), 1)))
+        bind(host)
+        return host
     }
 
-    func updateUIView(_ uiView: UISlider, context: Context) {
-        context.coordinator.parent = self
-        guard !context.coordinator.fingerDown, !context.coordinator.isFrozen else { return }
-        let target = Float(min(max(value, 0), 1))
-        if abs(uiView.value - target) > 0.0005 {
-            uiView.setValue(target, animated: false)
-        }
+    func updateUIView(_ uiView: SeekBarHostView, context: Context) {
+        bind(uiView)
+        guard !uiView.isTrackingTouch else { return }
+        uiView.setDisplayedValue(Float(min(max(value, 0), 1)))
     }
 
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var parent: SeekBar
-        weak var slider: UISlider?
-        var fingerDown = false
-        private var didChangeDuringTouch = false
-        private var lastFingerValue: Float = 0
-        private var frozenValue: Float = 0
-        private var freezeUntil: Date = .distantPast
-
-        var isFrozen: Bool { Date() < freezeUntil }
-
-        init(_ parent: SeekBar) {
-            self.parent = parent
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            true
-        }
-
-        private func valueForLocation(_ x: CGFloat, in slider: UISlider) -> Float {
-            let track = slider.trackRect(forBounds: slider.bounds)
-            guard track.width > 0 else { return slider.value }
-            let frac = (x - track.minX) / track.width
-            return Float(min(max(frac, 0), 1))
-        }
-
-        @objc func touchGesture(_ gr: UILongPressGestureRecognizer) {
-            guard let slider else { return }
-            switch gr.state {
-            case .began:
-                fingerDown = true
-                didChangeDuringTouch = false
-                freezeUntil = .distantPast
-                lastFingerValue = slider.value
-                parent.onScrubbing(true, Double(slider.value))
-            case .changed:
-                guard fingerDown else { return }
-                lastFingerValue = slider.value
-            case .ended, .cancelled, .failed:
-                guard fingerDown else { return }
-                let finalVal = didChangeDuringTouch ? lastFingerValue : valueForLocation(gr.location(in: slider).x, in: slider)
-                finishDrag(slider, at: finalVal)
-            default:
-                break
-            }
-        }
-
-        @objc func valueChanged(_ sender: UISlider) {
-            if !fingerDown {
-                // Reject trailing post-release momentum ticks from Liquid Glass.
-                if isFrozen {
-                    sender.setValue(frozenValue, animated: false)
-                }
-                return
-            }
-            didChangeDuringTouch = true
-            lastFingerValue = sender.value
-            let v = Double(sender.value)
+    private func bind(_ host: SeekBarHostView) {
+        let binding = _value
+        host.onScrubbing = onScrubbing
+        host.onValueChanged = { v in
             var tx = Transaction()
             tx.animation = nil
             withTransaction(tx) {
-                parent.value = v
+                binding.wrappedValue = v
             }
-            parent.onScrubbing(true, v)
-        }
-
-        @objc func controlEnded(_ sender: UISlider) {
-            if fingerDown {
-                finishDrag(sender, at: didChangeDuringTouch ? lastFingerValue : sender.value)
-            } else if isFrozen {
-                sender.setValue(frozenValue, animated: false)
-            }
-        }
-
-        private func finishDrag(_ slider: UISlider, at val: Float) {
-            fingerDown = false
-            frozenValue = min(max(val, 0), 1)
-            freezeUntil = Date().addingTimeInterval(0.45)
-            slider.layer.removeAllAnimations()
-            slider.setValue(frozenValue, animated: false)
-            let v = Double(frozenValue)
-            var tx = Transaction()
-            tx.animation = nil
-            withTransaction(tx) {
-                parent.value = v
-            }
-            parent.onScrubbing(false, v)
         }
     }
 }

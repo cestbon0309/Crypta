@@ -39,6 +39,38 @@ func TestInspectMP4Head(t *testing.T) {
 	}
 }
 
+func TestPlanStartupTail(t *testing.T) {
+	// Small MP4 (<=8 MiB): tight 128 KiB tail window, no far tail.
+	small := planStartupTail(2<<20 + 630<<10)
+	if small.farStart != -1 || small.nearStart != (2<<20+630<<10)-(128<<10) || small.tailStart != small.nearStart {
+		t.Fatalf("small plan = %+v", small)
+	}
+
+	// Medium MP4 (<=256 MiB): 1 MiB tail window, no far tail.
+	med := planStartupTail(210 << 20)
+	if med.farStart != -1 || med.nearStart != (210<<20)-(1<<20) || med.tailStart != med.nearStart {
+		t.Fatalf("medium plan = %+v", med)
+	}
+
+	// Large MP4 (>256 MiB): block-aligned 2.5 MiB near-tail + 6 MiB far-tail with zero overlap.
+	size := int64(500<<20 + 12345)
+	lg := planStartupTail(size)
+	if lg.nearStart%crypt.BlockData != 0 {
+		t.Fatalf("large nearStart %d not block-aligned", lg.nearStart)
+	}
+	if size-lg.nearStart < 2<<20+512<<10 || size-lg.nearStart >= 2<<20+512<<10+crypt.BlockData {
+		t.Fatalf("large near window = %d, want [2.5 MiB, 2.5 MiB + 64 KiB)", size-lg.nearStart)
+	}
+	if lg.nearStart-lg.farStart != 6<<20 || lg.tailStart != lg.farStart {
+		t.Fatalf("large far plan = %+v, want 6 MiB far window before nearStart", lg)
+	}
+	// Verify typical 2.37 MiB 1080p tail moov fits strictly inside near-tail so far-tail cancels immediately.
+	moovOff := size - 2_370_000
+	if moovOff < lg.nearStart {
+		t.Fatalf("2.37 MB moovOff=%d should be >= nearStart=%d", moovOff, lg.nearStart)
+	}
+}
+
 type slowCountingRemote struct {
 	remote.Remote
 	openDelay time.Duration

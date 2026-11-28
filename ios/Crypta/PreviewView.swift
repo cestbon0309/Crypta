@@ -255,6 +255,9 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var avTimeObserver: Any?
     private var avEndObserver: NSObjectProtocol?
     private var avFallbackWork: DispatchWorkItem?
+    private var avSeekGeneration: Int = 0
+    private var avSeekInFlight = false
+    private var avSeekStartedAt: Date = .distantPast
     private weak var vlcDrawableView: UIView?
 
     override init() {
@@ -266,8 +269,12 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         teardownAV()
     }
 
+    private var isAVSeekActive: Bool {
+        avSeekInFlight && Date().timeIntervalSince(avSeekStartedAt) < 10.0
+    }
+
     var effectiveCurrentSeconds: Double {
-        if let target = seekTargetSeconds, Date().timeIntervalSince(seekTargetAt) < 1.2 {
+        if let target = seekTargetSeconds, isAVSeekActive || Date().timeIntervalSince(seekTargetAt) < 1.2 {
             return target
         }
         return currentSeconds
@@ -431,8 +438,25 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             updateAVAspect(item.presentationSize)
             if let p = pending, durationSeconds > 0 {
                 pending = nil
-                let target = CMTime(seconds: durationSeconds * p, preferredTimescale: 600)
-                avPlayer.seek(to: target, toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600))
+                let targetSec = durationSeconds * p
+                seekTargetSeconds = targetSec
+                seekTargetAt = Date()
+                position = p
+                currentSeconds = targetSec
+                elapsed = formatClock(targetSec)
+                avSeekGeneration &+= 1
+                let gen = avSeekGeneration
+                avSeekInFlight = true
+                avSeekStartedAt = Date()
+                let target = CMTime(seconds: targetSec, preferredTimescale: 600)
+                let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
+                avPlayer.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.avSeekGeneration == gen else { return }
+                        self.avSeekInFlight = false
+                        self.seekTargetAt = Date()
+                    }
+                }
             }
             if avPlayer.timeControlStatus != .playing {
                 avPlayer.playImmediately(atRate: 1.0)
@@ -510,8 +534,11 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if sec > 0.01 && (!isVideoItem || (avLayer?.isReadyForDisplay ?? false)) {
             markAVFirstFrame(trigger: "time_tick")
         }
-        let recentSeek = Date().timeIntervalSince(seekTargetAt) < 0.8
-        if !scrubbing && !recentSeek {
+        // Keep the scrubber pinned to the seek target for the entire lifetime of
+        // AVPlayer's async remote seek, plus a brief grace window to absorb any
+        // stale pre-seek periodic tick already queued on the main thread.
+        let postSeekGrace = Date().timeIntervalSince(seekTargetAt) < 0.25
+        if !scrubbing && !isAVSeekActive && !postSeekGrace {
             currentSeconds = sec
             elapsed = formatClock(sec)
             if durationSeconds > 0 {
@@ -582,6 +609,8 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func teardownAV() {
+        avSeekGeneration &+= 1
+        avSeekInFlight = false
         avFallbackWork?.cancel()
         avFallbackWork = nil
         avObservations.forEach { $0.invalidate() }
@@ -707,17 +736,31 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 return
             }
             avEnded = false
+            avSeekGeneration &+= 1
+            let gen = avSeekGeneration
+            avSeekInFlight = true
+            avSeekStartedAt = Date()
             avPlayer.currentItem?.cancelPendingSeeks()
             let targetSec = durationSeconds * clamped
             let target = CMTime(seconds: targetSec, preferredTimescale: 600)
             let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
             avPlayer.seek(to: target, toleranceBefore: tol, toleranceAfter: tol) { [weak self] finished in
-                guard finished else { return }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.seekLoggedAt == seekAt else { return }
+                    guard let self, self.avSeekGeneration == gen else { return }
+                    self.avSeekInFlight = false
+                    self.seekTargetAt = Date()
+                    guard finished else { return }
+                    let cur = max(0, CMTimeGetSeconds(self.avPlayer.currentTime()))
+                    if !self.scrubbing, cur.isFinite, abs(cur - targetSec) <= 2.0 {
+                        self.currentSeconds = cur
+                        self.elapsed = formatClock(cur)
+                        if self.durationSeconds > 0 {
+                            self.position = min(max(cur / self.durationSeconds, 0), 1)
+                        }
+                    }
+                    guard self.seekLoggedAt == seekAt else { return }
                     self.seekLoggedAt = nil
                     let dtMs = Int(((CFAbsoluteTimeGetCurrent() - seekAt) * 1000).rounded())
-                    let cur = max(0, CMTimeGetSeconds(self.avPlayer.currentTime()))
                     PlaybackLog.shared.record("player.seek_ready", sid: self.sid, [
                         ("engine", "av"),
                         ("seek_ms", "\(dtMs)"),

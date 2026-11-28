@@ -112,6 +112,31 @@ func resolvePartSpans(it *Item, off, length int64) []partSpan {
 	return out
 }
 
+type startupTailPlan struct {
+	nearStart int64 // [nearStart, size) fetched on tailCtx
+	farStart  int64 // if >= 0, [farStart, nearStart) fetched on cancellable farTailCtx
+	tailStart int64 // earliest byte covered by speculative tail streams
+}
+
+// planStartupTail sizes the speculative tail-moov window(s) for an MP4 of the
+// given size. For large files (>256 MiB) it splits asymmetrically into a tight
+// 2.5 MiB near-tail (which covers most 1080p MP4 moov atoms with minimal wasted
+// mdat) and a cancellable 6 MiB far-tail (for larger moov atoms).
+func planStartupTail(size int64) startupTailPlan {
+	switch {
+	case size <= 8<<20:
+		s := max(int64(0), size-128<<10)
+		return startupTailPlan{nearStart: s, farStart: -1, tailStart: s}
+	case size <= 256<<20:
+		s := max(int64(0), size-1<<20)
+		return startupTailPlan{nearStart: s, farStart: -1, tailStart: s}
+	default:
+		nearStart := ((size - (2<<20 + 512<<10)) / crypt.BlockData) * crypt.BlockData
+		farStart := max(int64(0), nearStart-6<<20)
+		return startupTailPlan{nearStart: nearStart, farStart: farStart, tailStart: farStart}
+	}
+}
+
 // PrefetchStartup warms an MP4 file's head and tail moov in parallel over
 // dedicated HTTP/1.1 connections at t=0 so both fast-start and tail-moov MP4s
 // complete in ~1 Drive RTT instead of 2-3 serial RTTs.
@@ -153,6 +178,7 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 	baseCtx, baseCancel := context.WithTimeout(WithTraceSID(context.Background(), TraceSID(ctx)), 15*time.Second)
 	headCtx, headCancel := context.WithCancel(baseCtx)
 	tailCtx, tailCancel := context.WithCancel(baseCtx)
+	farTailCtx, farTailCancel := context.WithCancel(tailCtx)
 
 	var wg sync.WaitGroup
 	// Optional dynamic cap on the continuous head stream (in blocks) so if a
@@ -206,20 +232,10 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 
 	// 2. Lean tail window (covers tail-moov MP4s in parallel with block 0 RTT
 	// without over-opening cold TLS connections or wasting bandwidth on mdat).
-	var tailStart int64
-	switch {
-	case it.Size <= 8<<20:
-		tailStart = max(int64(0), it.Size-512<<10)
-		launchRange(tailCtx, tailStart, it.Size-tailStart, false)
-	case it.Size <= 256<<20:
-		tailStart = max(int64(0), it.Size-1<<20)
-		launchRange(tailCtx, tailStart, it.Size-tailStart, false)
-	default:
-		// Large MP4 (>256 MiB): split the last 8 MiB into two 4 MiB parallel
-		// HTTP/1.1 streams (only 2 tail connections + 1 deduplicated 32B header).
-		tailStart = it.Size - 8<<20
-		launchRange(tailCtx, tailStart, 4<<20, false)
-		launchRange(tailCtx, tailStart+4<<20, 4<<20, false)
+	tailPlan := planStartupTail(it.Size)
+	launchRange(tailCtx, tailPlan.nearStart, it.Size-tailPlan.nearStart, false)
+	if tailPlan.farStart >= 0 && tailPlan.farStart < tailPlan.nearStart {
+		launchRange(farTailCtx, tailPlan.farStart, tailPlan.nearStart-tailPlan.farStart, false)
 	}
 
 	// 3. Layout watcher: as soon as block 0 lands, inspect the MP4 box headers
@@ -228,6 +244,7 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 		defer func() {
 			wg.Wait()
 			headCancel()
+			farTailCancel()
 			tailCancel()
 			baseCancel()
 		}()
@@ -265,10 +282,15 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 				headCancel()
 			}
 			moovBytes := it.Size - layout.moovOff
-			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "tail", "moov_off", layout.moovOff, "moov_bytes", moovBytes)
+			farCanceled := false
+			if tailPlan.farStart >= 0 && layout.moovOff >= tailPlan.nearStart {
+				farTailCancel()
+				farCanceled = true
+			}
+			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "tail", "moov_off", layout.moovOff, "moov_bytes", moovBytes, "far_tail_canceled", farCanceled)
 			// If tail moov starts earlier than our initial speculative window (e.g. 9.8 MB moov), fetch the gap.
-			if layout.moovOff < tailStart && moovBytes <= 24<<20 {
-				launchRange(tailCtx, layout.moovOff, tailStart-layout.moovOff, false)
+			if layout.moovOff < tailPlan.tailStart && moovBytes <= 24<<20 {
+				launchRange(tailCtx, layout.moovOff, tailPlan.tailStart-layout.moovOff, false)
 			}
 		default:
 			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "unknown")

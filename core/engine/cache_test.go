@@ -163,3 +163,78 @@ func TestBlockCacheLRUEviction(t *testing.T) {
 		t.Fatal("expected blocks 0 and 2 retained")
 	}
 }
+
+func TestSmallRangeReadAheadAvoidsSerialSeekOpens(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "store")
+	files := filepath.Join(dir, "files")
+	os.MkdirAll(files, 0o755)
+
+	// 4 MiB file (64 blocks of 64 KiB).
+	payload := make([]byte, 4<<20)
+	rand.Read(payload)
+	os.WriteFile(filepath.Join(files, "seek.mp4"), payload, 0o644)
+
+	fs, err := New(&Config{Backend: "local", LocalRoot: store, Crypt: crypt.Options{Password: "pw"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := &countingRemote{Remote: fs.R}
+	fs.R = cr
+
+	m, err := NewManager(filepath.Join(dir, "state"), files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.SetFS(fs)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	tr, err := m.Add(Transfer{Kind: KindUpload, Local: "seek.mp4", Remote: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, m, tr.ID, StateDone)
+
+	it, err := fs.Stat(ctx, "seek.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Warm nonce first, then clear block cache to simulate a mid-playback seek.
+	rc0, err := fs.Open(ctx, it, 0, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(rc0)
+	rc0.Close()
+	fs.blocks.clear()
+
+	// Simulate AVPlayer issuing a 64 KiB seek probe at 1 MiB followed by
+	// consecutive 64 KiB reads; expanded 2 MiB read-ahead should serve all of
+	// them from a single remote open.
+	cr.opens.Store(0)
+	start := int64(1 << 20)
+	for i := int64(0); i < 12; i++ {
+		off := start + i*(64<<10)
+		rc, err := fs.Open(ctx, it, off, 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || !bytes.Equal(got, payload[off:off+64<<10]) {
+			t.Fatalf("chunk %d mismatch: err=%v len=%d", i, err, len(got))
+		}
+	}
+	if n := cr.opens.Load(); n != 1 {
+		t.Fatalf("12 sequential 64 KiB seek probes triggered %d remote opens, want 1", n)
+	}
+}

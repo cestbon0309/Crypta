@@ -27,6 +27,7 @@ type blockEntry struct {
 type rangeFlight struct {
 	mu      sync.Mutex
 	file    string
+	gen     uint64
 	start   int64
 	end     int64 // inclusive
 	nextBlk int64 // blocks in [start, nextBlk) have been stored in cache
@@ -57,6 +58,7 @@ func (rf *rangeFlight) finish() {
 // with in-flight range deduplication.
 type blockCache struct {
 	mu      sync.Mutex
+	gen     uint64
 	max     int64
 	bytes   int64
 	ll      *list.List
@@ -86,12 +88,41 @@ func (c *blockCache) get(k blockKey) []byte {
 	return nil
 }
 
+func (c *blockCache) has(k blockKey) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.items[k]
+	c.mu.Unlock()
+	return ok
+}
+
 func (c *blockCache) put(k blockKey, data []byte) {
 	if c == nil || len(data) == 0 || int64(len(data)) > c.max {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(k, data)
+}
+
+// putIfGen stores data only if the cache has not been cleared since gen.
+// Returns false if a clear() invalidated gen so background drainers stop promptly.
+func (c *blockCache) putIfGen(gen uint64, k blockKey, data []byte) bool {
+	if c == nil || len(data) == 0 || int64(len(data)) > c.max {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen != gen {
+		return false
+	}
+	c.putLocked(k, data)
+	return true
+}
+
+func (c *blockCache) putLocked(k blockKey, data []byte) {
 	if el := c.items[k]; el != nil {
 		e := el.Value.(*blockEntry)
 		c.bytes += int64(len(data)) - int64(len(e.data))
@@ -119,24 +150,34 @@ func (c *blockCache) clear() {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.gen++
 	c.ll.Init()
 	clear(c.items)
 	c.bytes = 0
+	var stale []*rangeFlight
+	for _, list := range c.flights {
+		stale = append(stale, list...)
+	}
+	clear(c.flights)
+	c.mu.Unlock()
+	for _, rf := range stale {
+		rf.finish()
+	}
 }
 
 func (c *blockCache) beginFlight(file string, start, end int64) *rangeFlight {
 	if c == nil || start > end {
 		return nil
 	}
+	c.mu.Lock()
 	rf := &rangeFlight{
 		file:    file,
+		gen:     c.gen,
 		start:   start,
 		end:     end,
 		nextBlk: start,
 		notify:  make(chan struct{}),
 	}
-	c.mu.Lock()
 	c.flights[file] = append(c.flights[file], rf)
 	c.mu.Unlock()
 	return rf
@@ -199,9 +240,10 @@ func (c *blockCache) hasFlight(file string, blk int64) bool {
 }
 
 // nextFlightStart returns the smallest active flight start strictly greater
-// than afterBlk for file, so a new remote open can cap its range right before
-// an already in-flight parallel range.
-func (c *blockCache) nextFlightStart(file string, afterBlk int64) (int64, bool) {
+// than afterBlk for file whose span is at least minSpan blocks, so a new
+// remote open caps its range before large parallel prefetch flights without
+// getting fragmented by tiny 1-2 block player probes.
+func (c *blockCache) nextFlightStart(file string, afterBlk, minSpan int64) (int64, bool) {
 	if c == nil {
 		return 0, false
 	}
@@ -210,6 +252,9 @@ func (c *blockCache) nextFlightStart(file string, afterBlk int64) (int64, bool) 
 	var best int64
 	found := false
 	for _, rf := range c.flights[file] {
+		if rf.end-rf.start+1 < minSpan {
+			continue
+		}
 		if rf.start > afterBlk && (!found || rf.start < best) {
 			best = rf.start
 			found = true

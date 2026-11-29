@@ -104,8 +104,12 @@ func http1Transport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.ForceAttemptHTTP2 = false
 	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-	t.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	t.TLSClientConfig = &tls.Config{
+		NextProtos:         []string{"http/1.1"},
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
+	}
 	t.MaxIdleConnsPerHost = 16
+	t.ReadBufferSize = 128 << 10
 	return t
 }
 
@@ -336,7 +340,9 @@ func (d *Drive) List(ctx context.Context, parentID string) ([]Entry, error) {
 			NextPageToken string      `json:"nextPageToken"`
 			Files         []driveFile `json:"files"`
 		}
-		if err := d.json(WithParallelHTTP(ctx), "GET", d.base+"/drive/v3/files?"+q.Encode(), nil, &res, 200); err != nil {
+		// Route directory listing through the multiplexed HTTP/2 client (d.hc)
+		// so background refreshes never steal warm HTTP/1.1 streaming sockets.
+		if err := d.json(ctx, "GET", d.base+"/drive/v3/files?"+q.Encode(), nil, &res, 200); err != nil {
 			return nil, err
 		}
 		for _, f := range res.Files {

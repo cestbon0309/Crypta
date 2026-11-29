@@ -327,14 +327,22 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
+    private static let audioSessionQueue = DispatchQueue(label: "app.crypta.audio-session", qos: .userInitiated)
+
     private func configureAudioSession() {
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .moviePlayback)
-            try session.setActive(true)
-        } catch {}
-        audioSessionMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000).rounded())
+        // Activate AVAudioSession asynchronously so cold IPC (30-60ms on iOS,
+        // longer with Bluetooth) overlaps with the first Drive RTT instead of
+        // delaying AVPlayer/VLC's initial HTTP request.
+        audioSessionMs = 0
+        Self.audioSessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                if session.category != .playback || session.mode != .moviePlayback {
+                    try session.setCategory(.playback, mode: .moviePlayback)
+                }
+                try session.setActive(true)
+            } catch {}
+        }
     }
 
     private func beginStallIfNeeded() {

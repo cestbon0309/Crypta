@@ -19,6 +19,12 @@ func TestHTTP1Transport(t *testing.T) {
 	srv.StartTLS()
 	defer srv.Close()
 	tr := http1Transport()
+	if tr.TLSClientConfig.ClientSessionCache == nil {
+		t.Fatal("expected TLS ClientSessionCache enabled for HTTP/1.1 session resumption")
+	}
+	if tr.ReadBufferSize < 64<<10 {
+		t.Fatalf("ReadBufferSize = %d, want >= 64 KiB", tr.ReadBufferSize)
+	}
 	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 	resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
 	if err != nil {

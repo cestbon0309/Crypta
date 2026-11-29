@@ -69,7 +69,7 @@ type FS struct {
 }
 
 const (
-	listTTL      = 30 * time.Second
+	listTTL      = 90 * time.Second
 	listStaleMax = 10 * time.Minute
 )
 
@@ -345,8 +345,8 @@ func (f *FS) list(ctx context.Context, p string, create, fresh bool) (map[string
 func (f *FS) invalidate(p string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	clear(f.nonces)
-	f.blocks.clear()
+	// file nonces and blockCache are keyed by immutable (id, ModTime, encSize)
+	// so directory mutations must not wipe warm video caches.
 	if dc := f.dirs[p]; dc != nil {
 		dc.items = nil
 	}
@@ -590,6 +590,13 @@ func plainBlockLen(fileSize, blk int64) int64 {
 // waits on any in-flight worker already fetching the block, and lazily opens a
 // dedicated HTTP/1.1 remote range only on a true miss. Bulk downloads bypass
 // the cache so they do not evict hot streaming blocks.
+// minSmallReadAheadBlocks sets the minimum remote fetch window (2 MiB) when a
+// cached streaming request misses on a tiny range (e.g. AVPlayer's 64 KiB
+// seek probes). Remaining blocks drain asynchronously into blockCache so the
+// next player ranges hit RAM at 0ms and the HTTP/1.1 socket returns cleanly
+// to the idle keep-alive pool.
+const minSmallReadAheadBlocks = 32
+
 type cachedPartReader struct {
 	f             *FS
 	ctx           context.Context
@@ -605,10 +612,12 @@ type cachedPartReader struct {
 	cache         bool
 	metrics       *StreamMetrics
 
-	curBuf []byte
-	body   io.ReadCloser
-	dec    io.Reader
-	flight *rangeFlight
+	curBuf     []byte
+	body       io.ReadCloser
+	dec        io.Reader
+	flight     *rangeFlight
+	detCancel  context.CancelFunc
+	stopCancel func() bool
 }
 
 func (r *cachedPartReader) Read(p []byte) (int, error) {
@@ -675,7 +684,7 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 	r.curBuf = r.curBuf[n:]
 	r.left -= int64(n)
 	if r.left <= 0 {
-		r.closeRemote()
+		r.finishOnComplete()
 	}
 	return n, nil
 }
@@ -689,36 +698,27 @@ func (r *cachedPartReader) setBlock(data []byte) {
 	}
 }
 
-// getNonce fetches and caches the 32-byte crypt header nonce for it,
-// deduplicating concurrent requests for the same part.
-func (f *FS) getNonce(ctx context.Context, it *Item, fileKey string) (crypt.Nonce, bool, int64, error) {
+// beginNonceFlight registers an in-flight nonce fetch owned by a blk=0 stream
+// so concurrent tail/seek opens for the same fileKey wait for its first 32
+// bytes instead of firing a redundant bytes=0-31 request.
+func (f *FS) beginNonceFlight(fileKey string) *nonceFlight {
 	f.mu.Lock()
-	if n, ok := f.nonces[fileKey]; ok {
-		f.mu.Unlock()
-		return n, true, 0, nil
+	defer f.mu.Unlock()
+	if _, ok := f.nonces[fileKey]; ok {
+		return nil
 	}
-	if nf := f.nonceFlights[fileKey]; nf != nil {
-		f.mu.Unlock()
-		t0 := time.Now()
-		select {
-		case <-nf.done:
-			return nf.nonce, false, time.Since(t0).Milliseconds(), nf.err
-		case <-ctx.Done():
-			return crypt.Nonce{}, false, time.Since(t0).Milliseconds(), ctx.Err()
-		}
+	if f.nonceFlights[fileKey] != nil {
+		return nil
 	}
 	nf := &nonceFlight{done: make(chan struct{})}
 	f.nonceFlights[fileKey] = nf
-	f.mu.Unlock()
+	return nf
+}
 
-	t0 := time.Now()
-	rc, err := f.R.Open(ctx, it.id, 0, crypt.HeaderSize)
-	var n crypt.Nonce
-	if err == nil {
-		n, err = readNonce(rc)
-		rc.Close()
+func (f *FS) finishNonceFlight(fileKey string, nf *nonceFlight, n crypt.Nonce, err error) {
+	if nf == nil {
+		return
 	}
-	ms := time.Since(t0).Milliseconds()
 	f.mu.Lock()
 	if err == nil {
 		f.nonces[fileKey] = n
@@ -729,18 +729,77 @@ func (f *FS) getNonce(ctx context.Context, it *Item, fileKey string) (crypt.Nonc
 	f.mu.Unlock()
 	nf.nonce, nf.err = n, err
 	close(nf.done)
-	return n, false, ms, err
+}
+
+// getNonce fetches and caches the 32-byte crypt header nonce for it,
+// deduplicating concurrent requests for the same part (including blk=0 streams).
+func (f *FS) getNonce(ctx context.Context, it *Item, fileKey string) (crypt.Nonce, bool, int64, error) {
+	t0 := time.Now()
+	for {
+		f.mu.Lock()
+		if n, ok := f.nonces[fileKey]; ok {
+			f.mu.Unlock()
+			return n, true, time.Since(t0).Milliseconds(), nil
+		}
+		if nf := f.nonceFlights[fileKey]; nf != nil {
+			f.mu.Unlock()
+			select {
+			case <-nf.done:
+				if nf.err == nil {
+					return nf.nonce, false, time.Since(t0).Milliseconds(), nil
+				}
+				// If the other owner was canceled while our ctx is still alive,
+				// fall through and try fetching the header directly.
+				if ctx.Err() != nil {
+					return crypt.Nonce{}, false, time.Since(t0).Milliseconds(), ctx.Err()
+				}
+				continue
+			case <-ctx.Done():
+				return crypt.Nonce{}, false, time.Since(t0).Milliseconds(), ctx.Err()
+			}
+		}
+		nf := &nonceFlight{done: make(chan struct{})}
+		f.nonceFlights[fileKey] = nf
+		f.mu.Unlock()
+
+		rc, err := f.R.Open(ctx, it.id, 0, crypt.HeaderSize)
+		var n crypt.Nonce
+		if err == nil {
+			n, err = readNonce(rc)
+			rc.Close()
+		}
+		f.finishNonceFlight(fileKey, nf, n, err)
+		return n, false, time.Since(t0).Milliseconds(), err
+	}
 }
 
 func (r *cachedPartReader) openRemote() error {
 	t0 := time.Now()
 	blk := r.curBlk
 	remoteLast := r.lastBlk
-	if r.cache {
-		// Cap our remote range right before any already in-flight parallel range
-		// (e.g. Stream B at 4 MiB) so we never download overlapping bytes.
-		if nextStart, ok := r.f.blocks.nextFlightStart(r.fileKey, blk); ok && nextStart-1 < remoteLast {
+	expanded := false
+	if r.cache && r.it.Size > 0 {
+		partMaxBlk := (r.it.Size - 1) / crypt.BlockData
+		if remoteLast-blk+1 < minSmallReadAheadBlocks && remoteLast < partMaxBlk {
+			target := min(partMaxBlk, blk+minSmallReadAheadBlocks-1)
+			// Stop speculative extension right before any block already in RAM.
+			for b := remoteLast + 1; b <= target; b++ {
+				if r.f.blocks.has(blockKey{r.fileKey, b}) {
+					target = b - 1
+					break
+				}
+			}
+			if target > remoteLast {
+				remoteLast = target
+				expanded = true
+			}
+		}
+		// Cap our remote range right before any already in-flight large range
+		// (>= 1 MiB) so we never download overlapping multi-MB streams while
+		// refusing to fragment around tiny 1-2 block player probes.
+		if nextStart, ok := r.f.blocks.nextFlightStart(r.fileKey, blk, 16); ok && nextStart-1 < remoteLast {
 			remoteLast = nextStart - 1
+			expanded = remoteLast > r.lastBlk
 		}
 	}
 	encEnd := crypt.BlockOffset(remoteLast + 1)
@@ -753,7 +812,17 @@ func (r *cachedPartReader) openRemote() error {
 
 	// Route cached streaming/prefetch opens through the HTTP/1.1 pool so
 	// concurrent ranges never experience HTTP/2 head-of-line blocking.
+	// When expanded for small-range read-ahead, open with a detached timeout
+	// context linked to r.ctx via AfterFunc so normal completion can hand off
+	// the remaining <=2 MiB to a background drainer without being killed by
+	// api.file's defer pcancel().
 	openCtx := r.ctx
+	var detCancel context.CancelFunc
+	var stopCancel func() bool
+	if expanded {
+		openCtx, detCancel = context.WithTimeout(WithTraceSID(context.Background(), TraceSID(r.ctx)), 10*time.Second)
+		stopCancel = context.AfterFunc(r.ctx, detCancel)
+	}
 	var dataNT *remote.NetTiming
 	if r.cache {
 		openCtx = remote.WithParallelHTTP(openCtx)
@@ -772,6 +841,14 @@ func (r *cachedPartReader) openRemote() error {
 			r.f.blocks.endFlight(rf)
 			rf = nil
 		}
+		if stopCancel != nil {
+			stopCancel()
+			stopCancel = nil
+		}
+		if detCancel != nil {
+			detCancel()
+			detCancel = nil
+		}
 	}
 
 	var body io.ReadCloser
@@ -780,8 +857,10 @@ func (r *cachedPartReader) openRemote() error {
 	if !have {
 		if blk == 0 {
 			startOff = 0
+			nf := r.f.beginNonceFlight(r.fileKey)
 			rc, err := r.f.R.Open(dataCtx, r.it.id, 0, encEnd)
 			if err != nil {
+				r.f.finishNonceFlight(r.fileKey, nf, crypt.Nonce{}, err)
 				cleanupFlight()
 				if r.cache {
 					kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err)}, dataNT)
@@ -790,6 +869,7 @@ func (r *cachedPartReader) openRemote() error {
 				return err
 			}
 			n, err := readNonce(rc)
+			r.f.finishNonceFlight(r.fileKey, nf, n, err)
 			if err != nil {
 				rc.Close()
 				cleanupFlight()
@@ -872,6 +952,8 @@ func (r *cachedPartReader) openRemote() error {
 	r.dec = r.f.C.NewDecrypter(body, nonce, blk)
 	r.remoteLastBlk = remoteLast
 	r.flight = rf
+	r.detCancel = detCancel
+	r.stopCancel = stopCancel
 	return nil
 }
 
@@ -883,7 +965,51 @@ func readNonce(rc io.Reader) (crypt.Nonce, error) {
 	return crypt.ParseHeader(hdr[:])
 }
 
+// finishOnComplete either hands off the tail of an expanded small-range
+// read-ahead to a background drainer (keeping the blocks warm and returning
+// the HTTP/1.1 connection cleanly to the idle pool) or closes immediately.
+func (r *cachedPartReader) finishOnComplete() {
+	if r.body != nil && r.cache && r.detCancel != nil && r.curBlk <= r.remoteLastBlk && r.remoteLastBlk-r.curBlk+1 <= minSmallReadAheadBlocks {
+		if r.stopCancel == nil || r.stopCancel() {
+			body, dec, rf, cancel := r.body, r.dec, r.flight, r.detCancel
+			startBlk, endBlk := r.curBlk, r.remoteLastBlk
+			fileKey, fileSize, blocks := r.fileKey, r.it.Size, r.f.blocks
+			r.body, r.dec, r.flight, r.detCancel, r.stopCancel = nil, nil, nil, nil, nil
+			go func() {
+				defer cancel()
+				defer body.Close()
+				defer blocks.endFlight(rf)
+				for blk := startBlk; blk <= endBlk; blk++ {
+					want := plainBlockLen(fileSize, blk)
+					buf := make([]byte, want)
+					if _, err := io.ReadFull(dec, buf); err != nil {
+						return
+					}
+					if rf != nil {
+						if !blocks.putIfGen(rf.gen, blockKey{fileKey, blk}, buf) {
+							return
+						}
+						rf.advance(blk + 1)
+					} else {
+						blocks.put(blockKey{fileKey, blk}, buf)
+					}
+				}
+			}()
+			return
+		}
+	}
+	r.closeRemote()
+}
+
 func (r *cachedPartReader) closeRemote() {
+	if r.stopCancel != nil {
+		r.stopCancel()
+		r.stopCancel = nil
+	}
+	if r.detCancel != nil {
+		r.detCancel()
+		r.detCancel = nil
+	}
 	if r.flight != nil {
 		r.f.blocks.endFlight(r.flight)
 		r.flight = nil

@@ -40,23 +40,30 @@ func TestInspectMP4Head(t *testing.T) {
 }
 
 func TestPlanStartupTail(t *testing.T) {
-	// Small MP4 (<=8 MiB): tight 128 KiB tail window, no far tail.
-	small := planStartupTail(2<<20 + 630<<10)
-	if small.farStart != -1 || small.nearStart != (2<<20+630<<10)-(128<<10) || small.tailStart != small.nearStart {
+	// Tiny MP4 (<=1 MiB): single full-file head stream, no separate tail.
+	tiny := planStartupTail(1 << 20)
+	if tiny.nearStart != -1 || tiny.midStart != -1 || tiny.farStart != -1 || tiny.tailStart != -1 {
+		t.Fatalf("tiny plan = %+v", tiny)
+	}
+
+	// Small MP4 (1..10 MiB): split into two halves covering full file in 1 RTT.
+	smallSize := int64(3<<20 + 500<<10)
+	small := planStartupTail(smallSize)
+	if small.midStart != -1 || small.farStart != -1 || small.nearStart <= 0 || small.nearStart%crypt.BlockData != 0 || small.tailStart != small.nearStart {
 		t.Fatalf("small plan = %+v", small)
 	}
 
-	// Medium MP4 (<=256 MiB): 1 MiB tail window, no far tail.
+	// Medium MP4 (10..256 MiB): 1 MiB tail window, no mid/far tail.
 	med := planStartupTail(210 << 20)
-	if med.farStart != -1 || med.nearStart != (210<<20)-(1<<20) || med.tailStart != med.nearStart {
+	if med.midStart != -1 || med.farStart != -1 || med.nearStart != (210<<20)-(1<<20) || med.tailStart != med.nearStart {
 		t.Fatalf("medium plan = %+v", med)
 	}
 
-	// Large MP4 (>256 MiB): block-aligned 2.5 MiB near-tail + 6 MiB far-tail with zero overlap.
+	// Large MP4 (256..768 MiB): block-aligned 2.5 MiB near-tail + 6 MiB far-tail.
 	size := int64(500<<20 + 12345)
 	lg := planStartupTail(size)
-	if lg.nearStart%crypt.BlockData != 0 {
-		t.Fatalf("large nearStart %d not block-aligned", lg.nearStart)
+	if lg.nearStart%crypt.BlockData != 0 || lg.midStart != -1 {
+		t.Fatalf("large plan = %+v", lg)
 	}
 	if size-lg.nearStart < 2<<20+512<<10 || size-lg.nearStart >= 2<<20+512<<10+crypt.BlockData {
 		t.Fatalf("large near window = %d, want [2.5 MiB, 2.5 MiB + 64 KiB)", size-lg.nearStart)
@@ -64,10 +71,24 @@ func TestPlanStartupTail(t *testing.T) {
 	if lg.nearStart-lg.farStart != 6<<20 || lg.tailStart != lg.farStart {
 		t.Fatalf("large far plan = %+v, want 6 MiB far window before nearStart", lg)
 	}
-	// Verify typical 2.37 MiB 1080p tail moov fits strictly inside near-tail so far-tail cancels immediately.
+	// Verify typical 2.37 MiB 1080p tail moov fits strictly inside near-tail.
 	moovOff := size - 2_370_000
 	if moovOff < lg.nearStart {
 		t.Fatalf("2.37 MB moovOff=%d should be >= nearStart=%d", moovOff, lg.nearStart)
+	}
+
+	// XL MP4 (>768 MiB): 2.5 MiB near + 4 MiB mid + 4 MiB far = 10.5 MiB in 3 chunks.
+	xlSize := int64(1500<<20 + 54321)
+	xl := planStartupTail(xlSize)
+	if xl.nearStart%crypt.BlockData != 0 || xl.midStart%crypt.BlockData != 0 || xl.farStart%crypt.BlockData != 0 {
+		t.Fatalf("xl starts not block-aligned: %+v", xl)
+	}
+	if xl.nearStart-xl.midStart != 4<<20 || xl.midStart-xl.farStart != 4<<20 || xl.tailStart != xl.farStart {
+		t.Fatalf("xl plan = %+v, want 4 MiB mid + 4 MiB far", xl)
+	}
+	// Verify a 9.5 MiB tail moov fits strictly inside xl.tailStart (1 RTT).
+	if xlSize-(9<<20+512<<10) < xl.tailStart {
+		t.Fatalf("9.5 MiB moov should fit inside xl tailStart=%d", xl.tailStart)
 	}
 }
 
@@ -292,5 +313,89 @@ func TestPrefetchStartupWarmsTailMoovAndStaleStatPreservesCache(t *testing.T) {
 	rcAgain.Close()
 	if n := sr.opens.Load(); n != 0 {
 		t.Fatalf("background list wiped blockCache (%d remote opens)", n)
+	}
+}
+
+func TestSmallFMP4FullPrefetchDedupesNonceAndWarmsWholeFile(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "store")
+	files := filepath.Join(dir, "files")
+	os.MkdirAll(files, 0o755)
+
+	// Build a 3 MiB fMP4-like file (ftyp + tiny 1 KiB head moov + mdat).
+	ftyp := box("ftyp", []byte("isom\x00\x00\x02\x00"))
+	moov := box("moov", box("mvhd", make([]byte, 1024)))
+	mdatBody := randBytes((3 << 20) - len(ftyp) - len(moov) - 8)
+	mdat := box("mdat", mdatBody)
+	mp4Data := append(append(ftyp, moov...), mdat...)
+	os.WriteFile(filepath.Join(files, "fmp4.mp4"), mp4Data, 0o644)
+
+	fs, err := New(&Config{Backend: "local", LocalRoot: store, Crypt: crypt.Options{Password: "pw"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := &slowCountingRemote{Remote: fs.R, openDelay: 25 * time.Millisecond}
+	fs.R = sr
+
+	m, err := NewManager(filepath.Join(dir, "state"), files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.SetFS(fs)
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	tr, err := m.Add(Transfer{Kind: KindUpload, Local: "fmp4.mp4", Remote: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, m, tr.ID, StateDone)
+
+	it, err := fs.Stat(ctx, "fmp4.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sr.opens.Store(0)
+	fs.PrefetchStartup(ctx, it, true)
+	rc0, err := fs.Open(ctx, it, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(rc0)
+	rc0.Close()
+
+	// Wait for both halves to finish populating blockCache.
+	time.Sleep(150 * time.Millisecond)
+
+	// Strictly 2 opens (head half + tail half): blk=0 shares its nonceFlight so
+	// no redundant 3rd bytes=0-31 open is sent.
+	if n := sr.opens.Load(); n != 2 {
+		t.Fatalf("small fMP4 prefetch triggered %d remote opens, want 2 (no duplicate nonce open)", n)
+	}
+
+	// Reading middle and end of the 3 MiB fMP4 must hit RAM with 0 extra opens.
+	sr.opens.Store(0)
+	for _, off := range []int64{1<<20 + 500<<10, 2<<20 + 900<<10} {
+		rc, err := fs.Open(ctx, it, off, 64<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || !bytes.Equal(got, mp4Data[off:off+64<<10]) {
+			t.Fatalf("read at %d mismatch: err=%v len=%d", off, err, len(got))
+		}
+	}
+	if n := sr.opens.Load(); n != 0 {
+		t.Fatalf("reads across 3 MiB fMP4 triggered %d extra opens, want 0", n)
 	}
 }

@@ -112,28 +112,45 @@ func resolvePartSpans(it *Item, off, length int64) []partSpan {
 	return out
 }
 
+const smallMP4FullPrefetchMax = 10 << 20
+
 type startupTailPlan struct {
-	nearStart int64 // [nearStart, size) fetched on tailCtx
-	farStart  int64 // if >= 0, [farStart, nearStart) fetched on cancellable farTailCtx
-	tailStart int64 // earliest byte covered by speculative tail streams
+	nearStart int64 // [nearStart, size) fetched on tailCtx (-1 when full-file head covers EOF)
+	midStart  int64 // if >= 0, [midStart, nearStart) fetched on cancellable midTailCtx
+	farStart  int64 // if >= 0, [farStart, midOrNearStart) fetched on cancellable farTailCtx
+	tailStart int64 // earliest byte covered by speculative tail streams (-1 if none)
 }
 
 // planStartupTail sizes the speculative tail-moov window(s) for an MP4 of the
-// given size. For large files (>256 MiB) it splits asymmetrically into a tight
-// 2.5 MiB near-tail (which covers most 1080p MP4 moov atoms with minimal wasted
-// mdat) and a cancellable 6 MiB far-tail (for larger moov atoms).
+// given size:
+//   - <= 10 MiB: full-file 1-RTT prefetch (single stream <=1 MiB, two halves
+//     for 1..10 MiB) so fMP4s and small tail-moov files never pay 2-5 serial RTTs.
+//   - <= 256 MiB: 1 MiB tail window.
+//   - 256..768 MiB: 2.5 MiB near-tail + cancellable 6 MiB far-tail (8.5 MiB).
+//   - > 768 MiB: 2.5 MiB near + 4 MiB mid + 4 MiB far (10.5 MiB in 3 parallel
+//     chunks) so 8-10 MiB moov atoms finish in 1 RTT with less mdat ahead.
 func planStartupTail(size int64) startupTailPlan {
 	switch {
-	case size <= 8<<20:
-		s := max(int64(0), size-128<<10)
-		return startupTailPlan{nearStart: s, farStart: -1, tailStart: s}
+	case size <= 1<<20:
+		return startupTailPlan{nearStart: -1, midStart: -1, farStart: -1, tailStart: -1}
+	case size <= smallMP4FullPrefetchMax:
+		mid := ((size / 2) / crypt.BlockData) * crypt.BlockData
+		if mid <= 0 {
+			return startupTailPlan{nearStart: -1, midStart: -1, farStart: -1, tailStart: -1}
+		}
+		return startupTailPlan{nearStart: mid, midStart: -1, farStart: -1, tailStart: mid}
 	case size <= 256<<20:
 		s := max(int64(0), size-1<<20)
-		return startupTailPlan{nearStart: s, farStart: -1, tailStart: s}
-	default:
+		return startupTailPlan{nearStart: s, midStart: -1, farStart: -1, tailStart: s}
+	case size <= 768<<20:
 		nearStart := ((size - (2<<20 + 512<<10)) / crypt.BlockData) * crypt.BlockData
 		farStart := max(int64(0), nearStart-6<<20)
-		return startupTailPlan{nearStart: nearStart, farStart: farStart, tailStart: farStart}
+		return startupTailPlan{nearStart: nearStart, midStart: -1, farStart: farStart, tailStart: farStart}
+	default:
+		nearStart := ((size - (2<<20 + 512<<10)) / crypt.BlockData) * crypt.BlockData
+		midStart := max(int64(0), nearStart-4<<20)
+		farStart := max(int64(0), midStart-4<<20)
+		return startupTailPlan{nearStart: nearStart, midStart: midStart, farStart: farStart, tailStart: farStart}
 	}
 }
 
@@ -178,7 +195,8 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 	baseCtx, baseCancel := context.WithTimeout(WithTraceSID(context.Background(), TraceSID(ctx)), 15*time.Second)
 	headCtx, headCancel := context.WithCancel(baseCtx)
 	tailCtx, tailCancel := context.WithCancel(baseCtx)
-	farTailCtx, farTailCancel := context.WithCancel(tailCtx)
+	midTailCtx, midTailCancel := context.WithCancel(tailCtx)
+	farTailCtx, farTailCancel := context.WithCancel(midTailCtx)
 
 	var wg sync.WaitGroup
 	// Optional dynamic cap on the continuous head stream (in blocks) so if a
@@ -201,18 +219,63 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 		spans := resolvePartSpans(it, off, length)
 		for _, sp := range spans {
 			rf := f.blocks.beginFlight(sp.fileKey, sp.start, sp.end)
+			// Register nonceFlight synchronously for blk=0 spans before
+			// launching tail goroutines so single-part files never race into
+			// a redundant bytes=0-31 request.
+			var preNF *nonceFlight
+			if sp.start == 0 {
+				preNF = f.beginNonceFlight(sp.fileKey)
+			}
 			wg.Add(1)
-			go func(sp partSpan, rf *rangeFlight) {
+			go func(sp partSpan, rf *rangeFlight, preNF *nonceFlight) {
 				defer wg.Done()
 				defer f.blocks.endFlight(rf)
 				var capFn func() int64
 				if checkHeadCap {
 					capFn = getHeadCap
 				}
-				f.prefetchSpan(wctx, fileID, sp, rf, capFn)
-			}(sp, rf)
+				f.prefetchSpan(wctx, fileID, sp, rf, preNF, capFn)
+			}(sp, rf, preNF)
 		}
 	}
+
+	// launchParallelGap splits a large missing moov gap (>3.5 MiB, e.g. an
+	// 18 MiB tail moov) across up to 3 parallel HTTP/1.1 streams so it finishes
+	// in ~1/3 the transfer time instead of crawling on one Drive socket.
+	launchParallelGap := func(wctx context.Context, off, length int64) {
+		if length <= 0 {
+			return
+		}
+		streams := 1
+		switch {
+		case length > 7<<20:
+			streams = 3
+		case length > 3<<20+512<<10:
+			streams = 2
+		}
+		if streams == 1 {
+			launchRange(wctx, off, length, false)
+			return
+		}
+		end := off + length
+		chunk := ((length / int64(streams)) / crypt.BlockData) * crypt.BlockData
+		if chunk < crypt.BlockData {
+			launchRange(wctx, off, length, false)
+			return
+		}
+		cur := off
+		for i := 0; i < streams && cur < end; i++ {
+			next := cur + chunk
+			if i == streams-1 || next > end {
+				next = end
+			}
+			launchRange(wctx, cur, next-cur, false)
+			cur = next
+		}
+	}
+
+	tailPlan := planStartupTail(it.Size)
+	smallFullFile := it.Size <= smallMP4FullPrefetchMax
 
 	// 1. For short probes (AVPlayer's bytes=0-1), start a continuous head stream
 	// from block 0 so req=1 joins blk=0 immediately and blocks 1..N keep flowing
@@ -220,22 +283,35 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 	var headEnd int64
 	if shortProbe {
 		switch {
-		case it.Size <= 8<<20:
-			headEnd = min(it.Size, 1<<20)
+		case smallFullFile:
+			if tailPlan.nearStart > 0 {
+				headEnd = tailPlan.nearStart
+			} else {
+				headEnd = it.Size
+			}
 		case it.Size <= 256<<20:
-			headEnd = min(it.Size, 2<<20)
+			headEnd = min(it.Size, 3<<20)
 		default:
 			headEnd = min(it.Size, 10<<20+512<<10)
 		}
-		launchRange(headCtx, 0, headEnd, true)
+		launchRange(headCtx, 0, headEnd, !smallFullFile)
 	}
 
-	// 2. Lean tail window (covers tail-moov MP4s in parallel with block 0 RTT
-	// without over-opening cold TLS connections or wasting bandwidth on mdat).
-	tailPlan := planStartupTail(it.Size)
-	var farTailBytes int64
-	if tailPlan.farStart >= 0 && tailPlan.farStart < tailPlan.nearStart {
-		farTailBytes = tailPlan.nearStart - tailPlan.farStart
+	// 2. Speculative tail window(s) (or second half for 1..10 MiB full-file
+	// prefetch so both tail-moov and fMP4 small videos finish in 1 RTT).
+	var nearTailBytes, midTailBytes, farTailBytes int64
+	if tailPlan.nearStart >= 0 && tailPlan.nearStart < it.Size {
+		nearTailBytes = it.Size - tailPlan.nearStart
+	}
+	if tailPlan.midStart >= 0 && tailPlan.midStart < tailPlan.nearStart {
+		midTailBytes = tailPlan.nearStart - tailPlan.midStart
+	}
+	farUpper := tailPlan.nearStart
+	if tailPlan.midStart >= 0 {
+		farUpper = tailPlan.midStart
+	}
+	if tailPlan.farStart >= 0 && tailPlan.farStart < farUpper {
+		farTailBytes = farUpper - tailPlan.farStart
 	}
 	RecordTrace(baseCtx, "mp4.prefetch_start",
 		"file", fileID,
@@ -243,21 +319,28 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 		"parts", max(1, len(it.parts)),
 		"short_probe", shortProbe,
 		"head_end", headEnd,
-		"near_tail", it.Size-tailPlan.nearStart,
+		"near_tail", nearTailBytes,
+		"mid_tail", midTailBytes,
 		"far_tail", farTailBytes,
 	)
-	launchRange(tailCtx, tailPlan.nearStart, it.Size-tailPlan.nearStart, false)
-	if tailPlan.farStart >= 0 && tailPlan.farStart < tailPlan.nearStart {
-		launchRange(farTailCtx, tailPlan.farStart, tailPlan.nearStart-tailPlan.farStart, false)
+	if nearTailBytes > 0 {
+		launchRange(tailCtx, tailPlan.nearStart, nearTailBytes, false)
+	}
+	if midTailBytes > 0 {
+		launchRange(midTailCtx, tailPlan.midStart, midTailBytes, false)
+	}
+	if farTailBytes > 0 {
+		launchRange(farTailCtx, tailPlan.farStart, farTailBytes, false)
 	}
 
 	// 3. Layout watcher: as soon as block 0 lands, inspect the MP4 box headers
-	// and immediately trim or cancel the unneeded branch.
+	// and immediately trim or cancel any unneeded speculative branch.
 	go func() {
 		defer func() {
 			wg.Wait()
 			headCancel()
 			farTailCancel()
+			midTailCancel()
 			tailCancel()
 			baseCancel()
 		}()
@@ -276,10 +359,24 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 			return
 		}
 		layout := inspectMP4Head(blk0, it.Size)
+		// For <=10 MiB files we intentionally keep the full-file 1-RTT prefetch
+		// running so fragmented MP4s (fMP4), tail-moov clips, and seeks all hit RAM.
+		if smallFullFile {
+			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", layout.kind, "full_file", true, "moov_end", layout.moovEnd, "moov_off", layout.moovOff)
+			return
+		}
 		switch layout.kind {
 		case "head":
-			tailCancel()
-			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "head", "moov_end", layout.moovEnd)
+			// A tiny head moov (<8 KiB) usually indicates fragmented MP4 (fMP4)
+			// whose mfra fragment index sits at EOF; keep near-tail for those.
+			isTinyFMP4 := layout.moovEnd > 0 && layout.moovEnd < 8<<10
+			if isTinyFMP4 {
+				farTailCancel()
+				midTailCancel()
+			} else {
+				tailCancel()
+			}
+			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "head", "moov_end", layout.moovEnd, "fmp4_hint", isTinyFMP4)
 			// Ensure head moov + 1.5 MiB of initial keyframes are covered.
 			wantEnd := min(it.Size, layout.moovEnd+1536<<10)
 			if shortProbe && wantEnd > headEnd && layout.moovEnd <= 24<<20 {
@@ -295,15 +392,21 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 				headCancel()
 			}
 			moovBytes := it.Size - layout.moovOff
+			midCanceled := false
 			farCanceled := false
-			if tailPlan.farStart >= 0 && layout.moovOff >= tailPlan.nearStart {
+			if tailPlan.midStart >= 0 && layout.moovOff >= tailPlan.nearStart {
+				midTailCancel()
+				midCanceled = true
+				farCanceled = true
+			} else if tailPlan.farStart >= 0 && layout.moovOff >= farUpper {
 				farTailCancel()
 				farCanceled = true
 			}
-			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "tail", "moov_off", layout.moovOff, "moov_bytes", moovBytes, "far_tail_canceled", farCanceled)
-			// If tail moov starts earlier than our initial speculative window (e.g. 9.8 MB moov), fetch the gap.
-			if layout.moovOff < tailPlan.tailStart && moovBytes <= 24<<20 {
-				launchRange(tailCtx, layout.moovOff, tailPlan.tailStart-layout.moovOff, false)
+			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "tail", "moov_off", layout.moovOff, "moov_bytes", moovBytes, "mid_tail_canceled", midCanceled, "far_tail_canceled", farCanceled)
+			// If tail moov starts earlier than our speculative window (e.g. 18 MB moov),
+			// fetch the missing gap across parallel streams.
+			if tailPlan.tailStart >= 0 && layout.moovOff < tailPlan.tailStart && moovBytes <= 24<<20 {
+				launchParallelGap(tailCtx, layout.moovOff, tailPlan.tailStart-layout.moovOff)
 			}
 		default:
 			RecordTrace(baseCtx, "mp4.prefetch", "file", fileID, "layout", "unknown")
@@ -313,8 +416,9 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 
 // prefetchSpan streams blocks [sp.start, sp.end] of sp.part over a dedicated
 // HTTP/1.1 connection directly into f.blocks, advancing rf after each block.
-func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *rangeFlight, capBlk func() int64) {
+func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *rangeFlight, preNF *nonceFlight, capBlk func() int64) {
 	if ctx.Err() != nil {
+		f.finishNonceFlight(sp.fileKey, preNF, crypt.Nonce{}, ctx.Err())
 		return
 	}
 	t0 := time.Now()
@@ -334,20 +438,26 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 	if !have {
 		if sp.start == 0 {
 			encStart = 0
+			nf := preNF
+			if nf == nil {
+				nf = f.beginNonceFlight(sp.fileKey)
+			}
 			rc, err := f.R.Open(dataCtx, sp.part.id, 0, encEnd)
 			if err != nil {
+				f.finishNonceFlight(sp.fileKey, nf, crypt.Nonce{}, err)
 				return
 			}
 			n, err := readNonce(rc)
+			f.finishNonceFlight(sp.fileKey, nf, n, err)
 			if err != nil {
 				rc.Close()
 				return
 			}
-			f.mu.Lock()
-			f.nonces[sp.fileKey] = n
-			f.mu.Unlock()
 			nonce, body = n, rc
 		} else {
+			if preNF != nil {
+				f.finishNonceFlight(sp.fileKey, preNF, crypt.Nonce{}, context.Canceled)
+			}
 			encStart = crypt.BlockOffset(sp.start)
 			type hdrRes struct {
 				nonce crypt.Nonce
@@ -376,6 +486,9 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 			nonce, body = hres.nonce, rc
 		}
 	} else {
+		if preNF != nil {
+			f.finishNonceFlight(sp.fileKey, preNF, nonce, nil)
+		}
 		encStart = crypt.BlockOffset(sp.start)
 		var err error
 		if body, err = f.R.Open(dataCtx, sp.part.id, encStart, encEnd-encStart); err != nil {
@@ -408,7 +521,13 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 		if _, err := io.ReadFull(dec, buf); err != nil {
 			return
 		}
-		f.blocks.put(blockKey{sp.fileKey, blk}, buf)
-		rf.advance(blk + 1)
+		if rf != nil {
+			if !f.blocks.putIfGen(rf.gen, blockKey{sp.fileKey, blk}, buf) {
+				return
+			}
+			rf.advance(blk + 1)
+		} else {
+			f.blocks.put(blockKey{sp.fileKey, blk}, buf)
+		}
 	}
 }

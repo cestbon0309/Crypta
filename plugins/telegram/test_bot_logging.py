@@ -26,15 +26,29 @@ def load_bot_module():
             super().__init__(f"Flood control exceeded. Retry in {retry_after} seconds")
             self.retry_after = retry_after
 
-    class TimedOut(Exception):
+    class NetworkError(Exception):
+        pass
+
+    class TimedOut(NetworkError):
         pass
 
     class BadRequest(Exception):
         pass
 
+    class FloodWaitError(Exception):
+        def __init__(self, seconds=0.01):
+            super().__init__(f"A wait of {seconds} seconds is required")
+            self.seconds = seconds
+
+    class FileReferenceExpiredError(Exception):
+        pass
+
     ensure_stub("httpx", {"AsyncClient": object})
     ensure_stub("telegram", {"Message": object, "Update": object})
-    ensure_stub("telegram.error", {"BadRequest": BadRequest, "RetryAfter": RetryAfter, "TimedOut": TimedOut})
+    ensure_stub(
+        "telegram.error",
+        {"BadRequest": BadRequest, "NetworkError": NetworkError, "RetryAfter": RetryAfter, "TimedOut": TimedOut},
+    )
     ensure_stub(
         "telegram.ext",
         {
@@ -45,7 +59,16 @@ def load_bot_module():
             "filters": types.SimpleNamespace(ATTACHMENT=None, TEXT=0, COMMAND=0),
         },
     )
-    ensure_stub("telethon", {"TelegramClient": object, "errors": types.SimpleNamespace()})
+    ensure_stub(
+        "telethon",
+        {
+            "TelegramClient": object,
+            "errors": types.SimpleNamespace(
+                FloodWaitError=FloodWaitError,
+                FileReferenceExpiredError=FileReferenceExpiredError,
+            ),
+        },
+    )
     ensure_stub("telethon.tl", {})
     ensure_stub("telethon.tl.functions", {})
     ensure_stub("telethon.tl.functions.messages", {"GetDiscussionMessageRequest": object})
@@ -421,6 +444,318 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已加密保存", rendered)
         self.assertIn("<code>/Telegram/movie.mkv</code>", rendered)
         self.assertIn("3.0 GB · 用时 4分12秒 · 平均", rendered)
+
+
+class TestBotDownloadRetries(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bot = load_bot_module()
+
+    def setUp(self):
+        self.bot._chat_pacers.clear()
+        self.bot._active_boards.clear()
+        self.bot.waiting.clear()
+        self.bot.moved.clear()
+        self.bot._download_sem = None
+        self.bot._link_sem = None
+        self.orig = {
+            "core": self.bot.core,
+            "ALLOWED": self.bot.ALLOWED,
+            "DOWNLOADS": self.bot.DOWNLOADS,
+            "API_DIR": self.bot.API_DIR,
+            "API_SHARE": self.bot.API_SHARE,
+            "LOCAL_MODE": self.bot.LOCAL_MODE,
+            "INTERVAL": self.bot.INTERVAL,
+            "BOARD_COALESCE": self.bot.BOARD_COALESCE,
+            "DOWNLOAD_RETRIES": self.bot.DOWNLOAD_RETRIES,
+            "DOWNLOAD_RETRY_DELAY": self.bot.DOWNLOAD_RETRY_DELAY,
+            "SEND_GAP": self.bot.SEND_GAP,
+            "EDIT_GAP": self.bot.EDIT_GAP,
+        }
+        self.bot.ALLOWED = {1}
+        self.bot.INTERVAL = 0.02
+        self.bot.BOARD_COALESCE = 0.01
+        self.bot.DOWNLOAD_RETRIES = 3
+        self.bot.DOWNLOAD_RETRY_DELAY = 0.01
+        self.bot.SEND_GAP = 0.0
+        self.bot.EDIT_GAP = 0.0
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(self.bot, k, v)
+        self.bot._active_boards.clear()
+        self.bot.waiting.clear()
+        self.bot.moved.clear()
+        self.bot._download_sem = None
+        self.bot._link_sem = None
+
+    def test_download_retry_delay_classification(self):
+        BadRequest = self.bot.BadRequest
+        TimedOut = self.bot.TimedOut
+        NetworkError = self.bot.NetworkError
+        RetryAfter = self.bot.RetryAfter
+        self.bot.DOWNLOAD_RETRIES = 3
+        self.bot.DOWNLOAD_RETRY_DELAY = 5.0
+
+        # Exponential backoff on transient Bot API / network errors.
+        self.assertEqual(
+            self.bot.download_retry_delay(BadRequest("Wrong file_id or the file is temporarily unavailable"), 1),
+            5.0,
+        )
+        self.assertEqual(
+            self.bot.download_retry_delay(BadRequest("Wrong file_id or the file is temporarily unavailable"), 2),
+            10.0,
+        )
+        self.assertEqual(self.bot.download_retry_delay(TimedOut("timed out"), 3), 20.0)
+        self.assertIsNone(self.bot.download_retry_delay(TimedOut("timed out"), 4))
+        self.assertEqual(self.bot.download_retry_delay(NetworkError("connection reset"), 1), 5.0)
+        self.assertEqual(self.bot.download_retry_delay(RetryAfter(12), 1), 13.0)
+
+        # Telethon transient errors.
+        self.assertEqual(self.bot.download_retry_delay(self.bot.errors.FloodWaitError(9), 1), 10.0)
+        self.assertEqual(self.bot.download_retry_delay(self.bot.errors.FileReferenceExpiredError(), 1), 5.0)
+
+        # Non-retryable errors fail fast.
+        self.assertIsNone(self.bot.download_retry_delay(BadRequest("File is too big"), 1))
+        self.assertIsNone(self.bot.download_retry_delay(BadRequest("Chat not found"), 1))
+        self.assertIsNone(self.bot.download_retry_delay(OSError("No space left on device"), 1))
+        self.assertIsNone(self.bot.download_retry_delay(asyncio.CancelledError(), 1))
+
+    async def test_on_media_retries_temporarily_unavailable_and_succeeds(self):
+        import tempfile
+
+        BadRequest = self.bot.BadRequest
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            api_dir = tmp_path / "bot-api"
+            dl_dir = tmp_path / "downloads"
+            api_dir.mkdir()
+            dl_dir.mkdir()
+            fetched_file = api_dir / "videos" / "clip.mp4"
+            fetched_file.parent.mkdir(parents=True)
+            fetched_file.write_bytes(b"video-data")
+
+            self.bot.API_DIR = api_dir
+            self.bot.API_SHARE = "telegram-bot-api"
+            self.bot.DOWNLOADS = dl_dir
+            self.bot.LOCAL_MODE = True
+
+            ready_calls = []
+            fail_calls = []
+
+            async def fake_core(method, path, body=None):
+                if method == "POST" and path == "/api/transfers":
+                    return {"id": "job-retry-1", "state": "queued"}
+                if method == "POST" and path.endswith("/progress"):
+                    return {"id": "job-retry-1", "state": "running", "speed": 100}
+                if method == "POST" and path.endswith("/ready"):
+                    ready_calls.append(body)
+                    return {"id": "job-retry-1", "state": "queued", "size": 10}
+                if method == "POST" and path.endswith("/fail"):
+                    fail_calls.append(body)
+                    return {"ok": True}
+                if method == "GET" and path == "/api/transfers":
+                    return {"transfers": [{"id": "job-retry-1", "name": "clip.mp4", "state": "done", "remote": "Telegram/clip.mp4"}]}
+                raise AssertionError(f"unexpected core call {method} {path}")
+
+            self.bot.core = fake_core
+
+            attempts = {"n": 0}
+            app_tasks_created = []
+
+            class FakeMedia:
+                file_name = "clip.mp4"
+                file_size = 10
+                file_unique_id = "uniq-1"
+
+                async def get_file(self, read_timeout=3600):
+                    attempts["n"] += 1
+                    if attempts["n"] <= 2:
+                        raise BadRequest("Wrong file_id or the file is temporarily unavailable")
+                    return types.SimpleNamespace(file_size=10, file_path=str(fetched_file))
+
+            class FakeSent:
+                text = ""
+
+                async def edit_text(self, text, **kwargs):
+                    self.text = text
+
+            class FakeMsg:
+                chat_id = 9101
+                message_id = 42
+                document = None
+                video = FakeMedia()
+                audio = None
+                voice = None
+                animation = None
+                video_note = None
+                photo = None
+
+                async def reply_text(self, text, **kwargs):
+                    m = FakeSent()
+                    m.text = text
+                    return m
+
+            def track_create_task(coro):
+                app_tasks_created.append(getattr(coro, "__qualname__", str(coro)))
+                return asyncio.create_task(coro)
+
+            update = types.SimpleNamespace(effective_user=types.SimpleNamespace(id=1), effective_message=FakeMsg())
+            context = types.SimpleNamespace(application=types.SimpleNamespace(create_task=track_create_task))
+
+            await self.bot.on_media(update, context)
+            board = self.bot._active_boards.get(9101)
+            if board and board._task:
+                await asyncio.wait_for(board._task, timeout=2.0)
+
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(len(ready_calls), 1)
+            self.assertEqual(fail_calls, [])
+            # media.get_file must NOT be wrapped in context.application.create_task (avoids duplicate unhandled bot error).
+            self.assertFalse(any("get_file" in name for name in app_tasks_created), app_tasks_created)
+
+    async def test_on_media_aborts_retry_sleep_when_canceled(self):
+        BadRequest = self.bot.BadRequest
+        self.bot.DOWNLOAD_RETRIES = 3
+        self.bot.DOWNLOAD_RETRY_DELAY = 10.0  # long sleep that must be canceled promptly
+        self.bot.LOCAL_MODE = True
+
+        progress_calls = {"n": 0}
+        fail_calls = []
+
+        async def fake_core(method, path, body=None):
+            if method == "POST" and path == "/api/transfers":
+                return {"id": "job-cancel-1", "state": "queued"}
+            if method == "POST" and path.endswith("/progress"):
+                progress_calls["n"] += 1
+                state = "canceled" if progress_calls["n"] >= 3 else "running"
+                return {"id": "job-cancel-1", "state": state, "speed": 0}
+            if method == "POST" and path.endswith("/fail"):
+                fail_calls.append(body)
+                return {"ok": True}
+            if method == "GET" and path == "/api/transfers":
+                return {"transfers": []}
+            raise AssertionError(f"unexpected core call {method} {path}")
+
+        self.bot.core = fake_core
+        attempts = {"n": 0}
+
+        class FakeMedia:
+            file_name = "slow.mp4"
+            file_size = 100
+            file_unique_id = "uniq-cancel"
+
+            async def get_file(self, read_timeout=3600):
+                attempts["n"] += 1
+                raise BadRequest("Wrong file_id or the file is temporarily unavailable")
+
+        class FakeSent:
+            text = ""
+
+            async def edit_text(self, text, **kwargs):
+                self.text = text
+
+        class FakeMsg:
+            chat_id = 9102
+            message_id = 43
+            document = None
+            video = FakeMedia()
+            audio = None
+            voice = None
+            animation = None
+            video_note = None
+            photo = None
+
+            async def reply_text(self, text, **kwargs):
+                return FakeSent()
+
+        update = types.SimpleNamespace(effective_user=types.SimpleNamespace(id=1), effective_message=FakeMsg())
+        context = types.SimpleNamespace(application=types.SimpleNamespace(create_task=asyncio.create_task))
+
+        await asyncio.wait_for(self.bot.on_media(update, context), timeout=1.0)
+        board = self.bot._active_boards.get(9102)
+        if board and board._task:
+            await asyncio.wait_for(board._task, timeout=1.0)
+
+        self.assertEqual(attempts["n"], 1)
+        self.assertEqual(fail_calls, [])
+
+    async def test_fetch_retries_and_refreshes_expired_file_reference(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp) / "downloads"
+            dl_dir.mkdir()
+            self.bot.DOWNLOADS = dl_dir
+
+            ready_calls = []
+
+            async def fake_core(method, path, body=None):
+                if method == "POST" and path == "/api/transfers":
+                    return {"id": "job-link-1", "state": "queued"}
+                if method == "POST" and path.endswith("/progress"):
+                    return {"id": "job-link-1", "state": "running", "speed": 100}
+                if method == "POST" and path.endswith("/ready"):
+                    ready_calls.append(body)
+                    return {"id": "job-link-1", "state": "queued", "size": 5}
+                if method == "GET" and path == "/api/transfers":
+                    return {"transfers": [{"id": "job-link-1", "name": "link.mp4", "state": "done", "remote": "Telegram/link.mp4"}]}
+                raise AssertionError(f"unexpected core call {method} {path}")
+
+            self.bot.core = fake_core
+
+            orig_msg = types.SimpleNamespace(
+                chat_id=-1001,
+                id=77,
+                file=types.SimpleNamespace(name="link.mp4", size=5, ext=".mp4"),
+                version=1,
+            )
+            fresh_msg = types.SimpleNamespace(
+                chat_id=-1001,
+                id=77,
+                file=types.SimpleNamespace(name="link.mp4", size=5, ext=".mp4"),
+                version=2,
+            )
+            seen_versions = []
+
+            FileReferenceExpiredError = self.bot.errors.FileReferenceExpiredError
+
+            class FakeClient:
+                async def download_media(self, message, file, progress_callback=None):
+                    seen_versions.append(message.version)
+                    if message.version == 1:
+                        raise FileReferenceExpiredError("file reference expired")
+                    file.write(b"hello")
+                    if progress_callback:
+                        progress_callback(5, 5)
+                    return file
+
+                async def get_messages(self, chat_id, ids):
+                    self.assert_args = (chat_id, ids)
+                    return fresh_msg
+
+            class FakeSent:
+                text = ""
+
+                async def edit_text(self, text, **kwargs):
+                    self.text = text
+
+            class FakeReplyMsg:
+                chat_id = 9103
+
+                async def reply_text(self, text, **kwargs):
+                    return FakeSent()
+
+            client = FakeClient()
+            context = types.SimpleNamespace(application=types.SimpleNamespace(create_task=asyncio.create_task))
+            await self.bot.fetch(client, orig_msg, FakeReplyMsg(), context)
+            board = self.bot._active_boards.get(9103)
+            if board and board._task:
+                await asyncio.wait_for(board._task, timeout=2.0)
+
+            self.assertEqual(seen_versions, [1, 2])
+            self.assertEqual(client.assert_args, (-1001, 77))
+            self.assertEqual(len(ready_calls), 1)
 
 
 if __name__ == "__main__":

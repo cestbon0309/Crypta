@@ -24,7 +24,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import httpx
 from telegram import Message, Update
-from telegram.error import BadRequest, RetryAfter, TimedOut
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from telethon import TelegramClient, errors
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
@@ -87,6 +87,10 @@ BAR_SMALL = 16  # cells of each file's bar in a batch message
 DOWNLOAD_CONCURRENT = max(int(os.environ.get("TELEGRAM_DOWNLOAD_CONCURRENT", "1") or 1), 1)
 # Max simultaneous Telethon account downloads for t.me message links.
 LINK_CONCURRENT = max(int(os.environ.get("TELEGRAM_LINK_CONCURRENT", "3") or 3), 1)
+# Automatic retries for transient Telegram download errors (e.g. DC glitches / temporarily unavailable).
+DOWNLOAD_RETRIES = max(int(os.environ.get("TELEGRAM_DOWNLOAD_RETRIES", "3") or 0), 0)
+DOWNLOAD_RETRY_DELAY = max(float(os.environ.get("TELEGRAM_DOWNLOAD_RETRY_DELAY", "5") or 1), 0.0)
+DOWNLOAD_RETRY_MAX_DELAY = 60.0
 SEND_GAP = 0.25  # min seconds between outbound messages/edits in one chat
 EDIT_GAP = 0.5   # min seconds between non-final progress edits in one chat
 # Telegram allows about 20 messages a minute in a group (edits count too),
@@ -1199,6 +1203,56 @@ async def on_link(msg: Message, context: ContextTypes.DEFAULT_TYPE, uid: int, li
         context.application.create_task(fetch(client, m, msg, context, adopt_status=adopt if i == 0 else None))
 
 
+def _optional_error_types(module: object, *names: str) -> tuple[type[BaseException], ...]:
+    out: list[type[BaseException]] = []
+    for name in names:
+        cls = getattr(module, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            out.append(cls)
+    return tuple(out)
+
+
+def is_file_reference_expired(exc: BaseException) -> bool:
+    cls = getattr(errors, "FileReferenceExpiredError", None)
+    if isinstance(cls, type) and issubclass(cls, BaseException) and isinstance(exc, cls):
+        return True
+    return "file reference" in str(exc).lower()
+
+
+def download_retry_delay(exc: BaseException, attempt: int) -> float | None:
+    """Return backoff seconds if a Telegram download error is transient and retryable."""
+    if attempt > DOWNLOAD_RETRIES or isinstance(exc, asyncio.CancelledError):
+        return None
+    backoff = min(DOWNLOAD_RETRY_DELAY * (2 ** (attempt - 1)), DOWNLOAD_RETRY_MAX_DELAY)
+    if isinstance(exc, RetryAfter):
+        return max(float(getattr(exc, "retry_after", 0)) + 1.0, backoff)
+    flood_types = _optional_error_types(errors, "FloodWaitError")
+    if flood_types and isinstance(exc, flood_types):
+        return max(float(getattr(exc, "seconds", 0)) + 1.0, backoff)
+    if isinstance(exc, BadRequest):
+        low = str(exc).lower()
+        if "too big" in low:
+            return None
+        if any(m in low for m in ("temporarily unavailable", "wrong file_id", "file reference", "try again")):
+            return backoff
+        return None
+    if isinstance(exc, (TimedOut, NetworkError, TimeoutError, ConnectionError)):
+        return backoff
+    httpx_transport = _optional_error_types(httpx, "TransportError")
+    if httpx_transport and isinstance(exc, httpx_transport):
+        return backoff
+    telethon_transient = _optional_error_types(
+        errors,
+        "FileReferenceExpiredError",
+        "ServerError",
+        "TimedOutError",
+        "RpcCallFailError",
+    )
+    if telethon_transient and isinstance(exc, telethon_transient):
+        return backoff
+    return None
+
+
 async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.DEFAULT_TYPE, adopt_status: Status | None = None) -> None:
     """Download one message's file with the account and hand it to the core."""
     name = Path(m.file.name or f"telegram-{m.chat_id}-{m.id}{m.file.ext or ''}".replace("--", "-")).name
@@ -1225,7 +1279,7 @@ async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.D
     # Stage under an opaque UUID path so local errors and ffmpeg logs never leak the filename.
     target_dir = DOWNLOADS / "telegram" / file_id
     target = target_dir / "file"
-    seen = {"done": 0, "canceled": False}
+    seen = {"done": 0, "phase": "从 Telegram 下载", "canceled": False}
     download = asyncio.current_task()
 
     async with link_sem():
@@ -1248,7 +1302,7 @@ async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.D
                 try:
                     cur = await core("POST", f"/api/transfers/{file_id}/progress", {"done": seen["done"], "size": size})
                     entry.state = "active"
-                    entry.phase = "从 Telegram 下载"
+                    entry.phase = seen["phase"]
                     entry.done = seen["done"]
                     entry.size = size
                     entry.speed = cur.get("speed", 0)
@@ -1263,11 +1317,47 @@ async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.D
         watcher = context.application.create_task(watch())
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            # Writing to an open file object prevents Telethon from appending extensions or renaming.
-            with target.open("wb") as fp:
-                saved = await client.download_media(m, file=fp, progress_callback=lambda done, total: seen.update(done=done))
-            if not saved:
-                raise RuntimeError("这条消息的文件下载不了")
+            cur_msg = m
+            max_attempts = 1 + DOWNLOAD_RETRIES
+            for attempt in range(1, max_attempts + 1):
+                if seen["canceled"]:
+                    raise asyncio.CancelledError
+                seen["phase"] = "从 Telegram 下载"
+                seen["done"] = 0
+                entry.phase = seen["phase"]
+                try:
+                    # Writing to an open file object prevents Telethon from appending extensions or renaming.
+                    with target.open("wb") as fp:
+                        saved = await client.download_media(cur_msg, file=fp, progress_callback=lambda done, total: seen.update(done=done))
+                    if not saved:
+                        raise RuntimeError("这条消息的文件下载不了")
+                    break
+                except Exception as e:
+                    if seen["canceled"]:
+                        raise
+                    delay = download_retry_delay(e, attempt)
+                    if delay is None:
+                        raise
+                    log.warning(
+                        "file=%s link download attempt %d/%d failed, retrying in %.1fs: %s",
+                        file_id,
+                        attempt,
+                        max_attempts,
+                        delay,
+                        e,
+                    )
+                    seen["phase"] = f"等待重试 ({attempt}/{DOWNLOAD_RETRIES})"
+                    entry.phase = seen["phase"]
+                    entry.speed = 0
+                    board.notify()
+                    await asyncio.sleep(delay)
+                    if is_file_reference_expired(e):
+                        try:
+                            refreshed = await client.get_messages(cur_msg.chat_id, ids=cur_msg.id)
+                            if refreshed and refreshed.file:
+                                cur_msg = refreshed
+                        except Exception as re_err:
+                            log.warning("file=%s could not refresh message for retry: %s", file_id, re_err)
             watcher.cancel()
             job = await core("POST", f"/api/transfers/{file_id}/ready", {"local": str(target.relative_to(DOWNLOADS)), "deleteSource": True})
             log.info("file=%s ready kind=telegram-link size=%d", file_id, job.get("size", size))
@@ -1360,7 +1450,7 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         base_bytes = temp_bytes() or 0
         # The same file sent twice is fetched once.
         waiting[file_id] = (getattr(media, "file_unique_id", None) or file_id, size)
-        get_file_task: asyncio.Task | None = None
+        active_task: asyncio.Task | None = None
 
         async def watch() -> None:
             nonlocal base_bytes
@@ -1381,8 +1471,8 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     cur = await core("POST", f"/api/transfers/{file_id}/progress", {"done": seen["done"], "size": size})
                     if cur["state"] == "canceled":
                         seen["canceled"] = True
-                        if get_file_task is not None and not get_file_task.done():
-                            get_file_task.cancel()
+                        if active_task is not None and not active_task.done():
+                            active_task.cancel()
                         return
                     entry.state = "active"
                     entry.phase = seen["phase"]
@@ -1401,11 +1491,41 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         watcher = context.application.create_task(watch())
         try:
+            max_attempts = 1 + DOWNLOAD_RETRIES
             try:
-                # A local Bot API server answers only after it has fetched the whole file.
-                get_file_task = context.application.create_task(media.get_file(read_timeout=3600))
-                tg_file = await get_file_task
+                for attempt in range(1, max_attempts + 1):
+                    if seen["canceled"]:
+                        raise asyncio.CancelledError
+                    seen["phase"] = "从 Telegram 下载"
+                    entry.phase = seen["phase"]
+                    try:
+                        # A local Bot API server answers only after it has fetched the whole file.
+                        # Use asyncio.create_task so handled errors are not double-logged by PTB's error handler.
+                        active_task = asyncio.create_task(media.get_file(read_timeout=3600))
+                        tg_file = await active_task
+                        break
+                    except Exception as e:
+                        if seen["canceled"]:
+                            raise
+                        delay = download_retry_delay(e, attempt)
+                        if delay is None:
+                            raise
+                        log.warning(
+                            "file=%s media download attempt %d/%d failed, retrying in %.1fs: %s",
+                            file_id,
+                            attempt,
+                            max_attempts,
+                            delay,
+                            e,
+                        )
+                        seen["phase"] = f"等待重试 ({attempt}/{DOWNLOAD_RETRIES})"
+                        entry.phase = seen["phase"]
+                        entry.speed = 0
+                        board.notify()
+                        active_task = asyncio.create_task(asyncio.sleep(delay))
+                        await active_task
             finally:
+                active_task = None
                 waiting.pop(file_id, None)
             size, seen["have"], seen["phase"] = tg_file.file_size or size, True, "转存到上传目录"
             entry.size = size
@@ -1444,7 +1564,40 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     await asyncio.to_thread(shutil.copyfile, source, target)
             else:
                 target_dir.mkdir(parents=True, exist_ok=True)
-                await tg_file.download_to_drive(custom_path=target, read_timeout=600)
+                try:
+                    for attempt in range(1, max_attempts + 1):
+                        if seen["canceled"]:
+                            raise asyncio.CancelledError
+                        try:
+                            active_task = asyncio.create_task(tg_file.download_to_drive(custom_path=target, read_timeout=600))
+                            await active_task
+                            break
+                        except Exception as e:
+                            if seen["canceled"]:
+                                raise
+                            delay = download_retry_delay(e, attempt)
+                            if delay is None:
+                                raise
+                            log.warning(
+                                "file=%s media download_to_drive attempt %d/%d failed, retrying in %.1fs: %s",
+                                file_id,
+                                attempt,
+                                max_attempts,
+                                delay,
+                                e,
+                            )
+                            seen["phase"] = f"等待重试 ({attempt}/{DOWNLOAD_RETRIES})"
+                            entry.phase = seen["phase"]
+                            entry.speed = 0
+                            board.notify()
+                            active_task = asyncio.create_task(asyncio.sleep(delay))
+                            await active_task
+                            seen["phase"] = "转存到上传目录"
+                            entry.phase = seen["phase"]
+                            active_task = asyncio.create_task(media.get_file(read_timeout=3600))
+                            tg_file = await active_task
+                finally:
+                    active_task = None
             watcher.cancel()
             job = await core("POST", f"/api/transfers/{file_id}/ready", {"local": local or str(target.relative_to(DOWNLOADS)), "deleteSource": True})
             log.info("file=%s ready kind=media size=%d", file_id, size)
@@ -1531,10 +1684,11 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 def main() -> None:
     configure_logging()
     log.info(
-        "bot starting local_mode=%s download_concurrent=%d link_concurrent=%d",
+        "bot starting local_mode=%s download_concurrent=%d link_concurrent=%d download_retries=%d",
         LOCAL_MODE,
         DOWNLOAD_CONCURRENT,
         LINK_CONCURRENT,
+        DOWNLOAD_RETRIES,
     )
     builder = (
         Application.builder()

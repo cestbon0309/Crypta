@@ -352,6 +352,25 @@ func (f *FS) invalidate(p string) {
 	}
 }
 
+// ClearPlaybackCache drops cached decrypted blocks, crypt header nonces, and
+// startup prefetch cooldowns so automated benchmarks can measure repeatable
+// cold starts. When closeConns is true it also closes idle remote HTTP sockets.
+func (f *FS) ClearPlaybackCache(closeConns bool) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	clear(f.nonces)
+	clear(f.startupFlights)
+	f.mu.Unlock()
+	f.blocks.clear()
+	if closeConns {
+		if ic, ok := f.R.(interface{ CloseIdleConnections() }); ok {
+			ic.CloseIdleConnections()
+		}
+	}
+}
+
 // forget drops a directory and everything below it from the cache.
 func (f *FS) forget(p string) {
 	f.mu.Lock()
@@ -735,8 +754,13 @@ func (r *cachedPartReader) openRemote() error {
 	// Route cached streaming/prefetch opens through the HTTP/1.1 pool so
 	// concurrent ranges never experience HTTP/2 head-of-line blocking.
 	openCtx := r.ctx
+	var dataNT *remote.NetTiming
 	if r.cache {
 		openCtx = remote.WithParallelHTTP(openCtx)
+	}
+	dataCtx := openCtx
+	if r.cache {
+		dataCtx, dataNT = remote.WithNetTiming(openCtx)
 	}
 
 	var rf *rangeFlight
@@ -756,11 +780,12 @@ func (r *cachedPartReader) openRemote() error {
 	if !have {
 		if blk == 0 {
 			startOff = 0
-			rc, err := r.f.R.Open(openCtx, r.it.id, 0, encEnd)
+			rc, err := r.f.R.Open(dataCtx, r.it.id, 0, encEnd)
 			if err != nil {
 				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
+					kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err)}, dataNT)
+					RecordTrace(r.ctx, "fs.remote_open", kv...)
 				}
 				return err
 			}
@@ -769,7 +794,8 @@ func (r *cachedPartReader) openRemote() error {
 				rc.Close()
 				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
+					kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd, "nonce_hit", false, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err)}, dataNT)
+					RecordTrace(r.ctx, "fs.remote_open", kv...)
 				}
 				return err
 			}
@@ -789,7 +815,7 @@ func (r *cachedPartReader) openRemote() error {
 			}()
 			startOff = crypt.BlockOffset(blk)
 			dt0 := time.Now()
-			rc, derr := r.f.R.Open(openCtx, r.it.id, startOff, encEnd-startOff)
+			rc, derr := r.f.R.Open(dataCtx, r.it.id, startOff, encEnd-startOff)
 			dataMs = time.Since(dt0).Milliseconds()
 			hres := <-hch
 			hdrMs = hres.ms
@@ -799,14 +825,16 @@ func (r *cachedPartReader) openRemote() error {
 				}
 				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, hres.err))
+					kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd - startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, hres.err)}, dataNT)
+					RecordTrace(r.ctx, "fs.remote_open", kv...)
 				}
 				return hres.err
 			}
 			if derr != nil {
 				cleanupFlight()
 				if r.cache {
-					RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, derr))
+					kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd - startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, derr)}, dataNT)
+					RecordTrace(r.ctx, "fs.remote_open", kv...)
 				}
 				return derr
 			}
@@ -818,10 +846,11 @@ func (r *cachedPartReader) openRemote() error {
 	} else {
 		startOff = crypt.BlockOffset(blk)
 		var err error
-		if body, err = r.f.R.Open(openCtx, r.it.id, startOff, encEnd-startOff); err != nil {
+		if body, err = r.f.R.Open(dataCtx, r.it.id, startOff, encEnd-startOff); err != nil {
 			cleanupFlight()
 			if r.cache {
-				RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", true, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err))
+				kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd - startOff, "nonce_hit", true, "open_ms", time.Since(t0).Milliseconds(), "err", redactItemError(r.it, r.fileID, err)}, dataNT)
+				RecordTrace(r.ctx, "fs.remote_open", kv...)
 			}
 			return err
 		}
@@ -832,9 +861,11 @@ func (r *cachedPartReader) openRemote() error {
 	if r.cache {
 		openMs := time.Since(t0).Milliseconds()
 		if !have && blk > 0 {
-			RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs)
+			kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd - startOff, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs}, dataNT)
+			RecordTrace(r.ctx, "fs.remote_open", kv...)
 		} else {
-			RecordTrace(r.ctx, "fs.remote_open", "file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd-startOff, "nonce_hit", have, "open_ms", openMs)
+			kv := appendNetTimingKV([]any{"file", r.fileID, "part", r.partIdx, "blk", blk, "last_blk", remoteLast, "enc_bytes", encEnd - startOff, "nonce_hit", have, "open_ms", openMs}, dataNT)
+			RecordTrace(r.ctx, "fs.remote_open", kv...)
 		}
 	}
 	r.body = body

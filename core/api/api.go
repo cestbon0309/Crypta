@@ -176,6 +176,14 @@ func (s *Server) Handler() http.Handler {
 		engine.PlaybackTrace.Clear()
 		s.done(w, nil)
 	}))
+	mux.HandleFunc("POST /api/debug/cache/clear", s.withFS(func(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
+		var in struct{ CloseConns bool }
+		_ = decode(r, &in)
+		fs.ClearPlaybackCache(in.CloseConns)
+		ctx := engine.WithTraceSID(r.Context(), r.URL.Query().Get("sid"))
+		engine.RecordTrace(ctx, "debug.cache_clear", "close_conns", in.CloseConns)
+		s.done(w, nil)
+	}))
 	// The thumbnail the server stored for a picture or a video; 404 without one.
 	mux.HandleFunc("GET /api/thumb", s.withFS(func(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 		it, err := fs.Stat(r.Context(), r.URL.Query().Get("path"))

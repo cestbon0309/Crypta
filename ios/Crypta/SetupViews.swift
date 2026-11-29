@@ -289,6 +289,11 @@ struct SettingsView: View {
                 Text("只清除这台手机上的配置，Google Drive 里的文件不会被删除。")
             }
             Section {
+                NavigationLink {
+                    PlaybackBenchmarkView()
+                } label: {
+                    Label("播放性能自动测试", systemImage: "speedometer")
+                }
                 Button {
                     exportPlaybackLogs(copyOnly: false)
                 } label: {

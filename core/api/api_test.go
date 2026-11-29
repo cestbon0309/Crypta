@@ -209,4 +209,39 @@ func TestStreamBytesCounter(t *testing.T) {
 	if len(engine.PlaybackTrace.Entries()) != 0 {
 		t.Fatalf("expected empty trace after clear")
 	}
+
+	// Verify /api/debug/cache/clear forces a cold remote open on the next read.
+	cacheClearReq, _ := http.NewRequest("POST", ts.URL+"/api/debug/cache/clear?sid=b1b2c3d4", strings.NewReader(`{"closeConns":true}`))
+	cacheClearReq.Header.Set("Authorization", "Bearer ok")
+	cacheClearReq.Header.Set("Content-Type", "application/json")
+	cacheClearResp, err := http.DefaultClient.Do(cacheClearReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheClearResp.Body.Close()
+	if cacheClearResp.StatusCode != 200 {
+		t.Fatalf("clear playback cache status = %d, want 200", cacheClearResp.StatusCode)
+	}
+
+	req4, _ := http.NewRequest("GET", ts.URL+"/api/file?path=PrivateDir/"+secretName+"&sid=b1b2c3d4", nil)
+	req4.Header.Set("Authorization", "Bearer ok")
+	resp4, err := http.DefaultClient.Do(req4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp4.Body)
+	resp4.Body.Close()
+
+	var afterClear strings.Builder
+	for _, e := range engine.PlaybackTrace.Entries() {
+		afterClear.WriteString(e.Line)
+		afterClear.WriteByte('\n')
+	}
+	afterStr := afterClear.String()
+	if !strings.Contains(afterStr, "debug.cache_clear sid=b1b2c3d4 close_conns=true") {
+		t.Fatalf("expected debug.cache_clear event:\n%s", afterStr)
+	}
+	if !strings.Contains(afterStr, "remote_opens=1") {
+		t.Fatalf("expected cold remote open after cache clear:\n%s", afterStr)
+	}
 }

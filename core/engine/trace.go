@@ -11,9 +11,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cestbon0309/crypta/core/remote"
 )
 
-const maxTraceEntries = 1000
+const maxTraceEntries = 4000
 
 // TraceEntry is one sanitized diagnostic log line with a millisecond Unix timestamp.
 type TraceEntry struct {
@@ -226,4 +228,28 @@ func RecordTrace(ctx context.Context, event string, kv ...any) {
 		b.WriteString(fmt.Sprint(kv[i+1]))
 	}
 	PlaybackTrace.Add("core", b.String())
+}
+
+// appendNetTimingKV appends sanitized httptrace stage timings to a trace kv slice.
+func appendNetTimingKV(kv []any, nt *remote.NetTiming) []any {
+	if nt == nil || !nt.Recorded {
+		return kv
+	}
+	kv = append(kv,
+		"reused", nt.Reused,
+		"dns_ms", nt.DNSMs,
+		"conn_ms", nt.ConnectMs,
+		"tls_ms", nt.TLSMs,
+		"ttfb_ms", nt.TTFBMs,
+	)
+	if nt.TokenMs > 0 {
+		kv = append(kv, "token_ms", nt.TokenMs)
+	}
+	if nt.Proto != "" {
+		kv = append(kv, "proto", nt.Proto)
+	}
+	if nt.Attempts > 1 {
+		kv = append(kv, "attempts", nt.Attempts)
+	}
+	return kv
 }

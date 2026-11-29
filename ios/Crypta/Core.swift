@@ -175,6 +175,12 @@ struct API {
         let _: Empty = try await post("api/debug/logs/clear")
     }
 
+    func clearPlaybackCache(closeConns: Bool = false, sid: String? = nil) async throws {
+        var q: [String: String] = [:]
+        if let sid, !sid.isEmpty { q["sid"] = sid }
+        let _: Empty = try await send("POST", "api/debug/cache/clear", query: q, body: ["closeConns": closeConns])
+    }
+
     func transfers() async throws -> [Transfer] {
         let r: TransferList = try await get("api/transfers")
         return r.transfers

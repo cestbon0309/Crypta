@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -37,6 +39,7 @@ type DriveConfig struct {
 
 type Drive struct {
 	cfg DriveConfig
+	ts  oauth2.TokenSource
 	hc  *http.Client
 	// bulk speaks HTTP/1.1: one connection per request in flight, where
 	// HTTP/2 would put them all on one.
@@ -65,9 +68,34 @@ func NewDrive(cfg DriveConfig) (*Drive, error) {
 	}
 	oc := &oauth2.Config{ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, Endpoint: oauth2.Endpoint{TokenURL: tokenURL, AuthStyle: oauth2.AuthStyleInParams}}
 	ts := oauth2.ReuseTokenSource(nil, oc.TokenSource(context.Background(), &tok))
+	d.ts = ts
 	d.hc = oauth2.NewClient(context.Background(), ts)
 	d.bulk = &http.Client{Transport: &oauth2.Transport{Source: ts, Base: http1Transport()}}
 	return d, nil
+}
+
+// CloseIdleConnections drops idle keep-alive sockets on both Drive clients.
+// Used by cold-start playback benchmarks to isolate connection establishment.
+func (d *Drive) CloseIdleConnections() {
+	if d == nil {
+		return
+	}
+	for _, hc := range []*http.Client{d.hc, d.bulk} {
+		if hc == nil {
+			continue
+		}
+		if ot, ok := hc.Transport.(*oauth2.Transport); ok {
+			base := ot.Base
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			if tr, ok := base.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		} else if tr, ok := hc.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 // http1Transport never speaks HTTP/2. A clone of the default transport
@@ -132,7 +160,97 @@ func (d *Drive) do(ctx context.Context, method, u string, hdr http.Header, body 
 		if bulk(ctx) || parallelHTTP(ctx) {
 			hc = d.bulk
 		}
+		nt := NetTimingFrom(ctx)
+		var (
+			traceMu   sync.Mutex
+			dnsAt     time.Time
+			connAt    time.Time
+			tlsAt     time.Time
+			wroteAt   time.Time
+			gotConnAt time.Time
+			snap      NetTiming
+		)
+		if nt != nil {
+			if d.ts != nil {
+				tTok := time.Now()
+				_, _ = d.ts.Token()
+				snap.TokenMs = time.Since(tTok).Milliseconds()
+			}
+			ct := &httptrace.ClientTrace{
+				DNSStart: func(httptrace.DNSStartInfo) {
+					traceMu.Lock()
+					dnsAt = time.Now()
+					traceMu.Unlock()
+				},
+				DNSDone: func(httptrace.DNSDoneInfo) {
+					traceMu.Lock()
+					if !dnsAt.IsZero() {
+						snap.DNSMs += time.Since(dnsAt).Milliseconds()
+					}
+					traceMu.Unlock()
+				},
+				ConnectStart: func(_, _ string) {
+					traceMu.Lock()
+					connAt = time.Now()
+					traceMu.Unlock()
+				},
+				ConnectDone: func(_, _ string, _ error) {
+					traceMu.Lock()
+					if !connAt.IsZero() {
+						snap.ConnectMs += time.Since(connAt).Milliseconds()
+					}
+					traceMu.Unlock()
+				},
+				TLSHandshakeStart: func() {
+					traceMu.Lock()
+					tlsAt = time.Now()
+					traceMu.Unlock()
+				},
+				TLSHandshakeDone: func(tls.ConnectionState, error) {
+					traceMu.Lock()
+					if !tlsAt.IsZero() {
+						snap.TLSMs += time.Since(tlsAt).Milliseconds()
+					}
+					traceMu.Unlock()
+				},
+				GotConn: func(info httptrace.GotConnInfo) {
+					traceMu.Lock()
+					gotConnAt = time.Now()
+					snap.Reused = info.Reused
+					snap.WasIdle = info.WasIdle
+					snap.IdleMs = info.IdleTime.Milliseconds()
+					traceMu.Unlock()
+				},
+				WroteRequest: func(httptrace.WroteRequestInfo) {
+					traceMu.Lock()
+					wroteAt = time.Now()
+					traceMu.Unlock()
+				},
+				GotFirstResponseByte: func() {
+					traceMu.Lock()
+					base := wroteAt
+					if base.IsZero() {
+						base = gotConnAt
+					}
+					if !base.IsZero() {
+						snap.TTFBMs = time.Since(base).Milliseconds()
+					}
+					traceMu.Unlock()
+				},
+			}
+			req = req.WithContext(httptrace.WithClientTrace(req.Context(), ct))
+		}
 		resp, err := hc.Do(req)
+		if nt != nil {
+			traceMu.Lock()
+			snap.Recorded = true
+			snap.Attempts = attempt + 1
+			if resp != nil {
+				snap.Proto = resp.Proto
+			}
+			*nt = snap
+			traceMu.Unlock()
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

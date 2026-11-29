@@ -79,6 +79,39 @@ func parallelHTTP(ctx context.Context) bool {
 	return p
 }
 
+// NetTiming holds sanitized per-request network stage timings captured via
+// net/http/httptrace for playback diagnostics.
+type NetTiming struct {
+	Recorded  bool
+	Reused    bool
+	WasIdle   bool
+	IdleMs    int64
+	TokenMs   int64
+	DNSMs     int64
+	ConnectMs int64
+	TLSMs     int64
+	TTFBMs    int64
+	Attempts  int
+	Proto     string
+}
+
+type netTimingKey struct{}
+
+// WithNetTiming attaches a NetTiming collector to ctx.
+func WithNetTiming(ctx context.Context) (context.Context, *NetTiming) {
+	nt := &NetTiming{}
+	return context.WithValue(ctx, netTimingKey{}, nt), nt
+}
+
+// NetTimingFrom extracts the NetTiming collector from ctx, if any.
+func NetTimingFrom(ctx context.Context) *NetTiming {
+	if ctx == nil {
+		return nil
+	}
+	nt, _ := ctx.Value(netTimingKey{}).(*NetTiming)
+	return nt
+}
+
 type sentKey struct{}
 
 // WithSent makes UploadChunk report, while a chunk is on its way, how many

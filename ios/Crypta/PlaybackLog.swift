@@ -15,7 +15,7 @@ final class PlaybackLog: @unchecked Sendable {
 
     private let lock = NSLock()
     private var entries: [Entry] = []
-    private let maxEntries = 1000
+    private let maxEntries = 4000
 
     private init() {}
 
@@ -65,7 +65,7 @@ final class PlaybackLog: @unchecked Sendable {
         try? await api?.clearDebugLogs()
     }
 
-    func exportText(api: API?, backend: String) async -> String {
+    func exportText(api: API?, backend: String, preamble: String? = nil) async -> String {
         lock.lock()
         let iosEntries = entries
         lock.unlock()
@@ -105,6 +105,10 @@ final class PlaybackLog: @unchecked Sendable {
             "# entries: \(merged.count) (filenames and paths anonymized)",
             ""
         ]
+        if let preamble, !preamble.isEmpty {
+            out.append(preamble)
+            out.append("")
+        }
         if merged.isEmpty {
             out.append("(暂无播放日志，请先打开播放 1～2 个视频后再导出)")
         } else {

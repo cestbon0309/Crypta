@@ -233,6 +233,19 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 	// 2. Lean tail window (covers tail-moov MP4s in parallel with block 0 RTT
 	// without over-opening cold TLS connections or wasting bandwidth on mdat).
 	tailPlan := planStartupTail(it.Size)
+	var farTailBytes int64
+	if tailPlan.farStart >= 0 && tailPlan.farStart < tailPlan.nearStart {
+		farTailBytes = tailPlan.nearStart - tailPlan.farStart
+	}
+	RecordTrace(baseCtx, "mp4.prefetch_start",
+		"file", fileID,
+		"size", it.Size,
+		"parts", max(1, len(it.parts)),
+		"short_probe", shortProbe,
+		"head_end", headEnd,
+		"near_tail", it.Size-tailPlan.nearStart,
+		"far_tail", farTailBytes,
+	)
 	launchRange(tailCtx, tailPlan.nearStart, it.Size-tailPlan.nearStart, false)
 	if tailPlan.farStart >= 0 && tailPlan.farStart < tailPlan.nearStart {
 		launchRange(farTailCtx, tailPlan.farStart, tailPlan.nearStart-tailPlan.farStart, false)
@@ -306,6 +319,7 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 	}
 	t0 := time.Now()
 	openCtx := remote.WithParallelHTTP(ctx)
+	dataCtx, dataNT := remote.WithNetTiming(openCtx)
 	encEnd := crypt.BlockOffset(sp.end + 1)
 	if encEnd > sp.part.encSize {
 		encEnd = sp.part.encSize
@@ -320,7 +334,7 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 	if !have {
 		if sp.start == 0 {
 			encStart = 0
-			rc, err := f.R.Open(openCtx, sp.part.id, 0, encEnd)
+			rc, err := f.R.Open(dataCtx, sp.part.id, 0, encEnd)
 			if err != nil {
 				return
 			}
@@ -346,7 +360,7 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 				hch <- hdrRes{nonce: n, ms: ms, err: err}
 			}()
 			dt0 := time.Now()
-			rc, derr := f.R.Open(openCtx, sp.part.id, encStart, encEnd-encStart)
+			rc, derr := f.R.Open(dataCtx, sp.part.id, encStart, encEnd-encStart)
 			dataMs = time.Since(dt0).Milliseconds()
 			hres := <-hch
 			hdrMs = hres.ms
@@ -364,7 +378,7 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 	} else {
 		encStart = crypt.BlockOffset(sp.start)
 		var err error
-		if body, err = f.R.Open(openCtx, sp.part.id, encStart, encEnd-encStart); err != nil {
+		if body, err = f.R.Open(dataCtx, sp.part.id, encStart, encEnd-encStart); err != nil {
 			return
 		}
 	}
@@ -372,9 +386,11 @@ func (f *FS) prefetchSpan(ctx context.Context, fileID string, sp partSpan, rf *r
 
 	openMs := time.Since(t0).Milliseconds()
 	if !have && sp.start > 0 {
-		RecordTrace(ctx, "fs.prefetch_open", "file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd-encStart, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs)
+		kv := appendNetTimingKV([]any{"file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd - encStart, "nonce_hit", false, "hdr_ms", hdrMs, "data_ms", dataMs, "open_ms", openMs}, dataNT)
+		RecordTrace(ctx, "fs.prefetch_open", kv...)
 	} else {
-		RecordTrace(ctx, "fs.prefetch_open", "file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd-encStart, "nonce_hit", have, "open_ms", openMs)
+		kv := appendNetTimingKV([]any{"file", fileID, "part", sp.partIdx, "blk", sp.start, "last_blk", sp.end, "enc_bytes", encEnd - encStart, "nonce_hit", have, "open_ms", openMs}, dataNT)
+		RecordTrace(ctx, "fs.prefetch_open", kv...)
 	}
 
 	dec := f.C.NewDecrypter(body, nonce, sp.start)

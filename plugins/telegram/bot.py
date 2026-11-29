@@ -11,6 +11,7 @@ has to do as well.
 
 import asyncio
 from collections import OrderedDict
+import html as _html
 import logging
 import os
 import re
@@ -79,7 +80,8 @@ LINK_RE = re.compile(r"^https?://(?:t|telegram)\.me/(?:s/)?(?:c/(\d+)|([A-Za-z]\
 accounts: dict[int, TelegramClient] = {}  # by the bot user who logged in
 logins: dict[int, dict] = {}  # logins under way: step, phone, hash
 INTERVAL = 1  # seconds between updates of a progress message
-BAR = 10
+BAR = 20        # cells of the main progress bar
+BAR_SMALL = 16  # cells of each file's bar in a batch message
 # Max simultaneous Bot API getFile downloads. Default 1 gives each file its
 # own accurate progress bar and speed while core uploads to Drive in parallel.
 DOWNLOAD_CONCURRENT = max(int(os.environ.get("TELEGRAM_DOWNLOAD_CONCURRENT", "1") or 1), 1)
@@ -87,6 +89,9 @@ DOWNLOAD_CONCURRENT = max(int(os.environ.get("TELEGRAM_DOWNLOAD_CONCURRENT", "1"
 LINK_CONCURRENT = max(int(os.environ.get("TELEGRAM_LINK_CONCURRENT", "3") or 3), 1)
 SEND_GAP = 0.25  # min seconds between outbound messages/edits in one chat
 EDIT_GAP = 0.5   # min seconds between non-final progress edits in one chat
+# Telegram allows about 20 messages a minute in a group (edits count too),
+# against about one a second in a private chat.
+GROUP_EDIT_GAP = 3.0  # min seconds between non-final progress edits in a group
 BOARD_COALESCE = 0.25  # brief delay before first batch message to collect burst arrivals
 MAX_BOARD_CHARS = 3800  # stay safely below Telegram's 4096-char message limit
 
@@ -124,6 +129,11 @@ class ChatPacer:
 
 
 _chat_pacers: dict[int, ChatPacer] = {}
+
+
+def edit_gap(chat_id: int) -> float:
+    """Min seconds between progress edits: groups and channels have negative ids."""
+    return max(GROUP_EDIT_GAP, EDIT_GAP) if chat_id < 0 else EDIT_GAP
 
 
 def chat_pacer(chat_id: int) -> ChatPacer:
@@ -267,19 +277,132 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-def progress(phase: str, name: str, done: int | None, size: int, speed: int = 0) -> str:
-    """The text of the progress message: phase and name, a bar, the numbers."""
-    lines = [f"{phase}：{name}"]
+def h(text) -> str:
+    """Escape text for Telegram's HTML parse mode."""
+    return _html.escape(str(text), quote=False)
+
+
+def html_to_plain(text: str) -> str:
+    """What an HTML status message reads as without its formatting."""
+    return _html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
+def human_pair(done: float, size: float) -> str:
+    """'1.24 / 2.91 GB': both sides in the unit of the total."""
+    for unit, scale, digits in (("TB", 1024**4, 2), ("GB", 1024**3, 2), ("MB", 1024**2, 1), ("KB", 1024, 0)):
+        if size >= scale:
+            return f"{done / scale:.{digits}f} / {size / scale:.{digits}f} {unit}"
+    return f"{done:.0f} / {size:.0f} B"
+
+
+def duration(seconds: float) -> str:
+    s = max(int(round(seconds)), 0)
+    if s < 60:
+        return f"{s}秒"
+    if s < 3600:
+        return f"{s // 60}分{s % 60}秒" if s % 60 else f"{s // 60}分"
+    return f"{s // 3600}小时{s % 3600 // 60}分"
+
+
+_EIGHTHS = "▏▎▍▌▋▊▉"
+
+
+def bar(frac: float, width: int = BAR) -> str:
+    """A monospace bar with 1/8-cell resolution, e.g. ▕████████▍░░░░░░░░░░░▏."""
+    frac = min(max(frac, 0.0), 1.0)
+    full, rem = divmod(int(frac * width * 8), 8)
+    if full >= width:
+        cells = "█" * width
+    else:
+        cells = "█" * full + (_EIGHTHS[rem - 1] if rem else "")
+        cells += "░" * (width - len(cells))
+    return f"<code>▕{cells}▏</code>"
+
+
+def phase_icon(phase: str) -> str:
+    if "排队" in phase:
+        return "⏳"
+    if "上传" in phase:
+        return "🔐"
+    if "转存" in phase:
+        return "📦"
+    if "下载" in phase:
+        return "⬇️"
+    return "🔄"
+
+
+def phase_step(phase: str) -> str:
+    """Where the phase sits in download-then-upload, e.g. ' · 第 1/2 步'."""
+    if "排队" in phase:
+        return ""
+    if "上传" in phase:
+        return " · 第 2/2 步"
+    if "下载" in phase or "转存" in phase:
+        return " · 第 1/2 步"
+    return ""
+
+
+def phase_short(phase: str) -> str:
+    if "排队" in phase:
+        return "排队"
+    if "上传" in phase:
+        return "加密上传"
+    if "转存" in phase:
+        return "转存"
+    if "下载" in phase:
+        return "下载"
+    return phase
+
+
+def rate_line(done: int, size: int, speed: int) -> str:
+    """'1.24 / 2.91 GB · 12.3 MB/s · 剩余 2分18秒'"""
+    parts = [human_pair(done, size) if size else human(done)]
+    if speed > 0:
+        parts.append(f"{human(speed)}/s")
+        if size and done < size:
+            parts.append(f"剩余 {duration((size - done) / speed)}")
+    return " · ".join(parts)
+
+
+def summary_line(size: int, elapsed: float) -> str:
+    """'2.91 GB · 用时 4分12秒 · 平均 11.8 MB/s'"""
+    parts = [human(size)] if size else []
+    parts.append(f"用时 {duration(elapsed)}")
+    if size and elapsed >= 1:
+        parts.append(f"平均 {human(size / elapsed)}/s")
+    return " · ".join(parts)
+
+
+def progress(phase: str, name: str, done: int | None, size: int, speed: int = 0, extra: str = "") -> str:
+    """The HTML of a progress message: phase and step, name, a bar, the numbers."""
+    lines = [f"{phase_icon(phase)} <b>{h(phase)}</b>{phase_step(phase)}", f"📄 {h(name)}"]
+    if extra:
+        lines.append(f"<i>{h(extra)}</i>")
     if done is None:
         lines.append(f"共 {human(size)}" if size else "进行中")
     elif size:
         frac = min(done / size, 1)
-        filled = int(frac * BAR)
-        lines.append(f"{'🟩' * filled}{'⬜' * (BAR - filled)} {frac * 100:.0f}%")
-        lines.append(f"{human(done)} / {human(size)}" + (f" · {human(speed)}/s" if speed > 0 else ""))
+        lines += ["", f"{bar(frac)} <b>{frac * 100:.0f}%</b>", rate_line(min(done, size), size, speed)]
     else:
-        lines.append(human(done) + (f" · {human(speed)}/s" if speed > 0 else ""))
+        lines.append(rate_line(done, 0, speed))
     return "\n".join(lines)
+
+
+def compact_progress(done: int | None, size: int, speed: int = 0, phase: str = "") -> str:
+    """One file's line in a batch message: '▕██████░░░▏ 61% · 下载 · 12.1 MB/s'."""
+    label = phase_short(phase) if phase else ""
+    if done is None:
+        parts = [f"共 {human(size)}" if size else "进行中"]
+    elif size:
+        frac = min(done / size, 1)
+        parts = [f"{bar(frac, BAR_SMALL)} {frac * 100:.0f}%"]
+    else:
+        parts = [human(done)]
+    if label:
+        parts.append(label)
+    if speed > 0:
+        parts.append(f"{human(speed)}/s")
+    return " · ".join(parts)
 
 
 class Status:
@@ -300,6 +423,25 @@ class Status:
         else:
             log.warning(msg, *args)
 
+    async def _reply(self, text: str) -> Message:
+        """Send text as HTML; if Telegram rejects the markup, send it as plain text."""
+        try:
+            return await self.reply_to.reply_text(text, parse_mode="HTML")
+        except BadRequest as e:
+            if "entit" not in str(e).lower():
+                raise
+            self._log_warn("status markup rejected, sending plain text: %s", e)
+            return await self.reply_to.reply_text(html_to_plain(text))
+
+    async def _edit(self, text: str) -> None:
+        try:
+            await self.message.edit_text(text, parse_mode="HTML")
+        except BadRequest as e:
+            if "entit" not in str(e).lower():
+                raise
+            self._log_warn("status markup rejected, editing as plain text: %s", e)
+            await self.message.edit_text(html_to_plain(text))
+
     async def _send_with_retry(self, text: str, attempts: int = 4) -> Message | None:
         for attempt in range(attempts):
             async with self._pacer.lock:
@@ -307,7 +449,7 @@ class Status:
                 if wait > 0:
                     await asyncio.sleep(wait)
                 try:
-                    msg = await self.reply_to.reply_text(text)
+                    msg = await self._reply(text)
                     self._pacer.next_at = time.monotonic() + SEND_GAP
                     return msg
                 except RetryAfter as e:
@@ -360,11 +502,11 @@ class Status:
                     if now < self._pacer.flood_until or now < self._pacer.next_edit_at:
                         return
                     try:
-                        await self.message.edit_text(text)
+                        await self._edit(text)
                         self.text = text
                         now = time.monotonic()
                         self._pacer.next_at = now + SEND_GAP
-                        self._pacer.next_edit_at = now + EDIT_GAP
+                        self._pacer.next_edit_at = now + edit_gap(self.reply_to.chat_id)
                     except RetryAfter as e:
                         delay = e.retry_after.total_seconds() if hasattr(e.retry_after, "total_seconds") else float(e.retry_after)
                         self._pacer.flood_until = max(self._pacer.flood_until, time.monotonic() + delay + 0.5)
@@ -395,7 +537,7 @@ class Status:
                     if wait > 0:
                         await asyncio.sleep(wait)
                     try:
-                        await self.message.edit_text(text)
+                        await self._edit(text)
                         self.text = text
                         self._pacer.next_at = time.monotonic() + SEND_GAP
                         return
@@ -423,29 +565,6 @@ def shorten_name(name: str, limit: int = 36) -> str:
     return f"{name[:head]}…{name[-10:]}"
 
 
-def _phase_icon(phase: str) -> str:
-    if "上传" in phase:
-        return "⬆️"
-    if "下载" in phase:
-        return "⬇️"
-    if "转存" in phase:
-        return "📦"
-    return "🔄"
-
-
-def _compact_progress_line(done: int | None, size: int, speed: int = 0) -> str:
-    if done is None:
-        return f"共 {human(size)}" if size else "进行中"
-    if size:
-        frac = min(done / size, 1)
-        filled = int(frac * BAR)
-        line = f"{'🟩' * filled}{'⬜' * (BAR - filled)} {frac * 100:.0f}% · {human(done)} / {human(size)}"
-        if speed > 0:
-            line += f" · {human(speed)}/s"
-        return line
-    return human(done) + (f" · {human(speed)}/s" if speed > 0 else "")
-
-
 def low_disk_hint() -> str:
     """Return a user-facing hint when staging or Bot API storage is nearly full."""
     for path in (API_DIR, DOWNLOADS):
@@ -457,6 +576,9 @@ def low_disk_hint() -> str:
     return ""
 
 
+TERMINAL = ("done", "failed", "canceled")
+
+
 class BoardEntry:
     """Live state of one transfer tracked inside a ChatBoard."""
 
@@ -464,6 +586,8 @@ class BoardEntry:
         self.key = key
         self.name = name
         self.size = size
+        self.created_at = time.monotonic()
+        self.ended_at: float | None = None
         self.state = "queued"  # queued | active | paused | done | failed | canceled
         self.phase = "排队中"
         self.done: int | None = None
@@ -476,8 +600,45 @@ class BoardEntry:
         self.stage: Path | None = None
 
     @property
+    def state(self) -> str:
+        return self._state
+
+    @state.setter
+    def state(self, value: str) -> None:
+        # Stamp when the transfer ended, for "用时" and "平均" in the final message.
+        self._state = value
+        if value in TERMINAL:
+            if self.ended_at is None:
+                self.ended_at = time.monotonic()
+        else:
+            self.ended_at = None
+
+    @property
     def is_terminal(self) -> bool:
-        return self.state in ("done", "failed", "canceled")
+        return self.state in TERMINAL
+
+    @property
+    def elapsed(self) -> float:
+        return (self.ended_at or time.monotonic()) - self.created_at
+
+    def fraction(self) -> float | None:
+        """How far along both steps (fetch, then encrypt and upload) it is, 0..1; None if unknown."""
+        if self.state == "done":
+            return 1.0
+        if not self.size or self.state not in ("queued", "active"):
+            return None
+        if self.state == "queued":
+            return 0.5 if "上传" in self.phase else 0.0
+        if self.shared_total is not None:
+            _, got, tot, _ = self.shared_total
+            step = min(got / tot, 1) if tot else 0.0
+        else:
+            step = min((self.done or 0) / self.size, 1)
+        if "上传" in self.phase:
+            return 0.5 + step / 2
+        if "转存" in self.phase:
+            return 0.5
+        return step / 2
 
 
 class ChatBoard:
@@ -517,27 +678,31 @@ class ChatBoard:
     def all_terminal(self) -> bool:
         return bool(self.entries) and all(e.is_terminal for e in self.entries)
 
+    def _render_single(self, e: BoardEntry) -> str:
+        note = h(e.note.strip()) if e.note.strip() else ""
+        tail = f"\n\n{note}" if note else ""
+        name = f"📄 {h(e.name)}"
+        if e.state == "done":
+            return f"✅ <b>已加密保存</b>\n{name}\n📁 <code>/{h(e.remote)}</code>\n{summary_line(e.size, e.elapsed)}{tail}"
+        if e.state == "failed":
+            return f"❌ <b>失败</b>\n{name}\n{h(e.error or '未知错误')}{tail}"
+        if e.state == "canceled":
+            return f"🚫 <b>已取消</b>\n{name}{tail}"
+        if e.state == "paused":
+            return f"⏸️ <b>已暂停</b>\n{name}"
+        if e.state == "queued":
+            return f"{phase_icon(e.phase)} <b>{h(e.phase)}</b>\n{name}"
+        if e.shared_total is not None:
+            count, got, total, spd = e.shared_total
+            return progress(e.phase, e.name, min(got, total or got), total, spd, extra=f"{count} 个文件同时下载，下面是合计进度")
+        return progress(e.phase, e.name, e.done, e.size, e.speed)
+
     def render(self) -> str:
+        """The HTML of the board's one message."""
         if not self.entries:
-            return "处理中…"
+            return "⏳ 处理中…"
         if len(self.entries) == 1:
-            e = self.entries[0]
-            if e.state == "done":
-                return f"✅ 已加密保存：/{e.remote}{e.note}"
-            if e.state == "failed":
-                return f"❌ {e.name} 失败：{e.error}{e.note}"
-            if e.state == "canceled":
-                return f"已取消：{e.name}{e.note}"
-            if e.state == "paused":
-                return f"已暂停：{e.name}"
-            if e.state == "queued":
-                return f"{e.phase}：{e.name}"
-            if e.shared_total is not None:
-                count, got, total, spd = e.shared_total
-                lines = progress(e.phase, e.name, min(got, total or got), total, spd).split("\n")
-                lines.insert(1, f"{count} 个文件同时下载，下面是合计进度")
-                return "\n".join(lines)
-            return progress(e.phase, e.name, e.done, e.size, e.speed)
+            return self._render_single(self.entries[0])
 
         active = [e for e in self.entries if e.state == "active"]
         queued = [e for e in self.entries if e.state == "queued"]
@@ -551,108 +716,111 @@ class ChatBoard:
         lines: list[str] = []
         if finished_all:
             if not failed and not canceled:
-                lines.append(f"✅ 全部完成（共 {total_n} 个文件）")
+                lines.append(f"✅ <b>全部完成</b> · 共 {total_n} 个文件")
             else:
-                parts = [f"共 {total_n} 个"]
-                if done:
-                    parts.append(f"完成 {len(done)}")
+                parts = [f"共 {total_n} 个", f"完成 {len(done)}"]
                 if failed:
                     parts.append(f"失败 {len(failed)}")
                 if canceled:
                     parts.append(f"取消 {len(canceled)}")
-                lines.append(f"📦 传输结束（{' · '.join(parts)}）")
+                lines.append(f"📦 <b>传输结束</b> · {' · '.join(parts)}")
+            start = min(e.created_at for e in self.entries)
+            end = max((e.ended_at or time.monotonic()) for e in self.entries)
+            lines.append(summary_line(sum(e.size for e in done), end - start))
         else:
-            parts = [f"共 {total_n} 个"]
-            if active:
-                parts.append(f"进行中 {len(active)}")
-            if queued:
-                parts.append(f"排队 {len(queued)}")
-            if paused:
-                parts.append(f"暂停 {len(paused)}")
-            if done:
-                parts.append(f"完成 {len(done)}")
-            if failed:
-                parts.append(f"失败 {len(failed)}")
-            if canceled:
-                parts.append(f"取消 {len(canceled)}")
-            lines.append(f"📦 传输进度（{' · '.join(parts)}）")
+            lines.append(f"📦 <b>批量传输</b> · 已完成 {len(done)}/{total_n}")
+            weighted = [(f, e.size) for e in self.entries if (f := e.fraction()) is not None]
+            weight = sum(s for _, s in weighted)
+            if weight:
+                frac = sum(f * s for f, s in weighted) / weight
+                lines.append(f"{bar(frac)} <b>{frac * 100:.0f}%</b>")
+                speed = sum(e.speed for e in active if e.shared_total is None)
+                shared = next((e.shared_total for e in active if e.shared_total is not None), None)
+                if shared is not None:
+                    speed += shared[3]
+                if speed > 0:
+                    # Each file is moved twice (fetched, then uploaded), hence the 2.
+                    remaining = sum((1 - f) * 2 * s for f, s in weighted)
+                    lines.append(f"{human(speed)}/s · 剩余约 {duration(remaining / speed)}")
 
         if active:
             lines.append("")
             shown_shared = False
             max_active = 10
             for e in active[:max_active]:
-                icon = _phase_icon(e.phase)
-                lines.append(f"{icon} {e.phase}：{shorten_name(e.name, 44)}")
+                lines.append(f"{phase_icon(e.phase)} {h(shorten_name(e.name, 40))}")
                 if e.shared_total is not None:
                     if not shown_shared:
                         count, got, tot, spd = e.shared_total
-                        lines.append(f"   {count} 个同时下载：{_compact_progress_line(min(got, tot or got), tot, spd)}")
+                        lines.append(f"{compact_progress(min(got, tot or got), tot, spd, e.phase)} · {count} 个合计")
                         shown_shared = True
                     else:
-                        lines.append(f"   共 {human(e.size)}" if e.size else "   下载中")
+                        lines.append(f"共 {human(e.size)}" if e.size else "下载中")
                 else:
-                    lines.append(f"   {_compact_progress_line(e.done, e.size, e.speed)}")
+                    lines.append(compact_progress(e.done, e.size, e.speed, e.phase))
             if len(active) > max_active:
                 lines.append(f"… 另有 {len(active) - max_active} 个进行中")
 
-        if paused:
-            names = "、".join(shorten_name(e.name, 24) for e in paused[:3])
-            suffix = " 等" if len(paused) > 3 else ""
-            lines.append(f"\n⏸️ 已暂停（{len(paused)} 个）：{names}{suffix}")
-
-        if queued:
-            names = "、".join(shorten_name(e.name, 24) for e in queued[:3])
-            suffix = " 等" if len(queued) > 3 else ""
-            lines.append(f"\n⏳ 排队中（{len(queued)} 个）：{names}{suffix}")
+        if not finished_all:
+            counts = []
+            if queued:
+                counts.append(f"⏳ 排队 {len(queued)}")
+            if paused:
+                counts.append(f"⏸️ 暂停 {len(paused)}")
+            if failed:
+                counts.append(f"❌ 失败 {len(failed)}")
+            if canceled:
+                counts.append(f"🚫 取消 {len(canceled)}")
+            if counts:
+                lines.append("")
+                lines.append("　".join(counts))
 
         if failed:
             lines.append("")
             max_failed = 8
             for e in failed[:max_failed]:
                 err = (e.error or "未知错误").splitlines()[0][:80]
-                lines.append(f"❌ {shorten_name(e.name, 30)}：{err}")
+                lines.append(f"❌ {h(shorten_name(e.name, 30))} — {h(err)}")
             if len(failed) > max_failed:
                 lines.append(f"❌ … 另有 {len(failed) - max_failed} 个失败")
 
         if canceled:
-            names = "、".join(shorten_name(e.name, 24) for e in canceled[:3])
+            names = "、".join(h(shorten_name(e.name, 24)) for e in canceled[:3])
             suffix = " 等" if len(canceled) > 3 else ""
-            lines.append(f"\n🚫 已取消（{len(canceled)} 个）：{names}{suffix}")
-
-        if done:
-            lines.append("")
-            if finished_all:
-                shown = 0
-                cur_len = sum(len(x) + 1 for x in lines)
-                for e in done:
-                    item_line = f"✅ /{e.remote or e.name}"
-                    if cur_len + len(item_line) + 40 > MAX_BOARD_CHARS:
-                        break
-                    lines.append(item_line)
-                    cur_len += len(item_line) + 1
-                    shown += 1
-                if shown < len(done):
-                    lines.append(f"✅ … 另有 {len(done) - shown} 个已加密保存")
-            elif len(done) <= 3:
-                for e in done:
-                    lines.append(f"✅ /{e.remote or e.name}")
-            else:
-                recent = "、".join(shorten_name(e.name, 22) for e in done[-3:])
-                lines.append(f"✅ 已完成 {len(done)} 个（最近：{recent}）")
+            lines.append(f"\n🚫 已取消：{names}{suffix}")
 
         notes = []
         for e in self.entries:
             n = e.note.strip()
             if n and n not in notes:
                 notes.append(n)
-        if notes:
+        note_text = "\n".join(h(n) for n in notes)
+
+        if done:
+            # An expandable quote: a few lines show, the rest open on tap.
+            # While running, the newest files come first so they stay visible.
+            items = done if finished_all else list(reversed(done))
+            used = sum(len(x) + 1 for x in lines) + len(note_text) + 80
+            shown: list[str] = []
+            for e in items:
+                item = f"<code>/{h(e.remote or e.name)}</code>"
+                if used + len(item) + 1 > MAX_BOARD_CHARS:
+                    break
+                shown.append(item)
+                used += len(item) + 1
+            if len(shown) < len(done):
+                shown.append(f"… 另有 {len(done) - len(shown)} 个已加密保存")
             lines.append("")
-            lines.extend(notes)
+            lines.append("<blockquote expandable>" + "\n".join([f"✅ 已完成 {len(done)} 个", *shown]) + "</blockquote>")
+
+        if note_text:
+            lines.append("")
+            lines.append(note_text)
 
         text = "\n".join(lines)
-        if len(text) > 4000:
-            text = text[:3990].rstrip() + "\n…"
+        if len(html_to_plain(text)) > 4000:
+            # Cutting the markup could leave a tag open; send it plain instead.
+            text = h(html_to_plain(text)[:3990].rstrip()) + "\n…"
         return text
 
     async def _poll_core(self) -> None:
@@ -814,17 +982,17 @@ async def follow(status: Status, job: dict, note: str = "", stage: Path | None =
             register_sensitive(cur["remote"], file_id)
         if cur["state"] == "done":
             log.info("file=%s transfer completed state=done", file_id)
-            await status.show(f"✅ 已加密保存：/{cur['remote']}{note}", final=True)
+            await status.show(f"✅ <b>已加密保存</b>\n📄 {h(name)}\n📁 <code>/{h(cur['remote'])}</code>{h(note)}", final=True)
         elif cur["state"] == "failed":
             log.warning("file=%s transfer completed state=failed", file_id)
-            await status.show(f"❌ {name} 失败：{cur.get('error', '')}{note}", final=True)
+            await status.show(f"❌ <b>失败</b>\n📄 {h(name)}\n{h(cur.get('error', ''))}{h(note)}", final=True)
         elif cur["state"] == "canceled":
             log.info("file=%s transfer completed state=canceled", file_id)
-            await status.show(f"已取消：{name}{note}", final=True)
+            await status.show(f"🚫 <b>已取消</b>\n📄 {h(name)}{h(note)}", final=True)
         elif cur["state"] == "paused":
-            await status.show(f"已暂停：{name}")
+            await status.show(f"⏸️ <b>已暂停</b>\n📄 {h(name)}")
         elif cur["state"] == "queued":
-            await status.show(f"排队中：{name}")
+            await status.show(f"⏳ <b>排队中</b>\n📄 {h(name)}")
         else:
             await status.show(progress(phases.get(cur.get("phase"), "处理中"), name, cur["done"], cur.get("size", 0), cur.get("speed", 0)))
         if cur["state"] in ("done", "failed", "canceled"):
@@ -870,7 +1038,7 @@ def together(phase: str, name: str, got: int) -> str:
     """The progress message while several files are fetched at once."""
     count, got, total, speed = shared_fetch_snapshot(got)
     lines = progress(phase, name, min(got, total or got), total, speed).split("\n")
-    lines.insert(1, f"{count} 个文件同时下载，下面是合计进度")
+    lines.insert(2, f"<i>{count} 个文件同时下载，下面是合计进度</i>")
     return "\n".join(lines)
 
 
@@ -995,7 +1163,7 @@ async def on_link(msg: Message, context: ContextTypes.DEFAULT_TYPE, uid: int, li
     has_board = (msg.chat_id in _active_boards) and not _active_boards[msg.chat_id].sealed
     status = Status(msg)
     if not has_board:
-        await status.send_initial(f"正在读取消息：{link[0]}")
+        await status.send_initial(f"🔎 正在读取消息：{h(link[0])}")
     try:
         client = await account(uid)
         if not await client.is_user_authorized():
@@ -1019,7 +1187,7 @@ async def on_link(msg: Message, context: ContextTypes.DEFAULT_TYPE, uid: int, li
         found = [m for m in found if m.file]
     except Exception as e:
         log.exception("link=%s read failed", link_id)
-        await status.show(f"❌ 读取失败：{e}", final=True)
+        await status.show(f"❌ 读取失败：{h(e)}", final=True)
         return
     if not found:
         log.info("link=%s resolved files=0", link_id)

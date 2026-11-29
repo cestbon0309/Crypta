@@ -147,14 +147,14 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
                 self.text = text
                 self.edits = []
 
-            async def edit_text(self, text):
+            async def edit_text(self, text, **kwargs):
                 self.text = text
                 self.edits.append(text)
 
         class FakeIncoming:
             chat_id = 1001
 
-            async def reply_text(self, text):
+            async def reply_text(self, text, **kwargs):
                 calls["n"] += 1
                 if calls["n"] <= 2:
                     raise TimedOut("Timed out")
@@ -181,7 +181,7 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
                 self.text = text
                 self.first_edit = True
 
-            async def edit_text(self, text):
+            async def edit_text(self, text, **kwargs):
                 if self.first_edit:
                     self.first_edit = False
                     raise BadRequest("Message is not modified")
@@ -194,7 +194,7 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.raised = False
 
-            async def reply_text(self, text):
+            async def reply_text(self, text, **kwargs):
                 if not self.raised:
                     self.raised = True
                     raise RetryAfter(0.01)
@@ -208,6 +208,55 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.text, "从 Telegram 下载：a.mp4")
         await status.show("✅ 完成", final=True)
         self.assertEqual(edits, ["✅ 完成"])
+
+    async def test_status_falls_back_to_plain_text_when_markup_is_rejected(self):
+        BadRequest = self.bot.BadRequest
+        calls = []
+
+        class FakeSent:
+            async def edit_text(self, text, **kwargs):
+                calls.append(("edit", text, kwargs.get("parse_mode")))
+                if kwargs.get("parse_mode"):
+                    raise BadRequest("Can't parse entities: unsupported start tag")
+
+        class FakeIncoming:
+            chat_id = 7007
+
+            async def reply_text(self, text, **kwargs):
+                calls.append(("reply", text, kwargs.get("parse_mode")))
+                if kwargs.get("parse_mode"):
+                    raise BadRequest("Can't parse entities: unsupported start tag")
+                return FakeSent()
+
+        status = self.bot.Status(FakeIncoming())
+        await status.send_initial("⏳ <b>排队中</b>\n📄 a&amp;b.mp4")
+        self.assertEqual(calls[-1], ("reply", "⏳ 排队中\n📄 a&b.mp4", None))
+        await status.show("✅ <b>完成</b>", final=True)
+        self.assertEqual(calls[-1], ("edit", "✅ 完成", None))
+
+    async def test_group_chats_get_slower_progress_edits(self):
+        def make(chat):
+            edits = []
+
+            class FakeSent:
+                async def edit_text(self, text, **kwargs):
+                    edits.append(text)
+
+            class FakeIncoming:
+                chat_id = chat
+
+                async def reply_text(self, text, **kwargs):
+                    return FakeSent()
+
+            return self.bot.Status(FakeIncoming()), edits
+
+        for chat, expected in ((8008, ["a", "b", "done"]), (-1001234567890, ["a", "done"])):
+            status, edits = make(chat)
+            await status.send_initial("start")
+            await status.show("a")
+            await status.show("b")  # right after "a": skipped in a group
+            await status.show("done", final=True)  # the final message is never held back
+            self.assertEqual(edits, expected, chat)
 
     def test_default_download_concurrency_is_one(self):
         self.assertEqual(self.bot.DOWNLOAD_CONCURRENT, 1)
@@ -236,14 +285,14 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
                 self.text = text
                 self.edits = []
 
-            async def edit_text(self, text):
+            async def edit_text(self, text, **kwargs):
                 self.text = text
                 self.edits.append(text)
 
         class FakeIncoming:
             chat_id = 3003
 
-            async def reply_text(self, text):
+            async def reply_text(self, text, **kwargs):
                 m = FakeSent(text)
                 sent_messages.append(m)
                 return m
@@ -276,11 +325,11 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
             # All 20 files must be consolidated into ONE single message (not 20).
             self.assertEqual(len(sent_messages), 1)
             combined = sent_messages[0].text
-            self.assertIn("共 20 个", combined)
+            self.assertIn("已完成 0/20", combined)
             self.assertIn("video_01.mp4", combined)
             self.assertIn("video_02.mp4", combined)
             self.assertIn("加密上传", combined)
-            self.assertIn("排队中（18 个）", combined)
+            self.assertIn("排队 18", combined)
 
             # Finish all 20 entries (19 done, 1 failed) and confirm final edit + seal.
             core_state["f2"] = {"id": "f2", "name": "video_02.mp4", "state": "done", "remote": "Telegram/video_02.mp4"}
@@ -324,8 +373,54 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
             e.remote = f"Telegram/very_long_movie_filename_number_{i:03d}_1080p_x264.mp4"
         rendered = board.render()
         self.assertLessEqual(len(rendered), 4000)
-        self.assertIn("全部完成（共 60 个文件）", rendered)
+        self.assertIn("全部完成</b> · 共 60 个文件", rendered)
         self.assertIn("另有", rendered)
+        self.assertEqual(rendered.count("<blockquote expandable>"), rendered.count("</blockquote>"))
+
+    def test_progress_bar_has_eighth_cell_resolution(self):
+        bar = self.bot.bar
+        self.assertEqual(bar(0, 4), "<code>▕░░░░▏</code>")
+        self.assertEqual(bar(1, 4), "<code>▕████▏</code>")
+        self.assertEqual(bar(0.5, 4), "<code>▕██░░▏</code>")
+        self.assertEqual(bar(0.42, 20), "<code>▕████████▍░░░░░░░░░░░▏</code>")
+        for f in (0, 0.01, 0.333, 0.5, 0.999, 1, 1.5, -1):
+            self.assertEqual(len(bar(f, 16)), len("<code></code>") + 18)
+
+    def test_progress_and_board_escape_file_names(self):
+        text = self.bot.progress("从 Telegram 下载", "<b>a&b</b>.mkv", 100, 400, 10)
+        self.assertIn("&lt;b&gt;a&amp;b&lt;/b&gt;.mkv", text)
+        self.assertIn("第 1/2 步", text)
+        self.assertIn("25%", text)
+        self.assertIn("剩余", text)
+
+        class FakeIncoming:
+            chat_id = 5005
+
+        board = self.bot.ChatBoard(5005, FakeIncoming())
+        a = board.add("a", "<x>.mp4", size=1000)
+        a.state, a.phase, a.done, a.speed = "active", "加密上传", 500, 50
+        b = board.add("b", "y&z.mp4", size=1000)
+        b.state, b.error = "failed", "<boom>"
+        rendered = board.render()
+        self.assertIn("&lt;x&gt;.mp4", rendered)
+        self.assertIn("y&amp;z.mp4", rendered)
+        self.assertIn("&lt;boom&gt;", rendered)
+        self.assertIn("75%", rendered)  # half of step 2 of 2
+        plain = self.bot.html_to_plain(rendered)
+        self.assertIn("<x>.mp4", plain)
+
+    def test_done_message_reports_size_and_time(self):
+        class FakeIncoming:
+            chat_id = 6006
+
+        board = self.bot.ChatBoard(6006, FakeIncoming())
+        e = board.add("a", "movie.mkv", size=3 * 1024**3)
+        e.created_at -= 252
+        e.state, e.remote = "done", "Telegram/movie.mkv"
+        rendered = board.render()
+        self.assertIn("已加密保存", rendered)
+        self.assertIn("<code>/Telegram/movie.mkv</code>", rendered)
+        self.assertIn("3.0 GB · 用时 4分12秒 · 平均", rendered)
 
 
 if __name__ == "__main__":

@@ -96,6 +96,10 @@ EDIT_GAP = 0.5   # min seconds between non-final progress edits in one chat
 # Telegram allows about 20 messages a minute in a group (edits count too),
 # against about one a second in a private chat.
 GROUP_EDIT_GAP = 3.0  # min seconds between non-final progress edits in a group
+REPOST_GAP = 3.0  # min seconds between moving the progress message back to the bottom
+# Once every file of a message is saved to Drive, delete that message. In a
+# group the bot has to be an admin allowed to delete messages.
+DELETE_SOURCE = os.environ.get("TELEGRAM_DELETE_SOURCE", "1").strip().lower() not in ("0", "false", "no", "off")
 BOARD_COALESCE = 0.25  # brief delay before first batch message to collect burst arrivals
 MAX_BOARD_CHARS = 3800  # stay safely below Telegram's 4096-char message limit
 
@@ -147,6 +151,30 @@ def chat_pacer(chat_id: int) -> ChatPacer:
     return p
 
 log = logging.getLogger("crypta-telegram")
+
+
+async def delete_message(m: Message) -> bool:
+    """Delete a message, paced with the chat's other calls; False if it could not be deleted."""
+    pacer = chat_pacer(m.chat_id)
+    for attempt in range(3):
+        async with pacer.lock:
+            wait = max(pacer.flood_until, pacer.next_at) - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                await m.delete()
+                pacer.next_at = time.monotonic() + SEND_GAP
+                return True
+            except RetryAfter as e:
+                delay = e.retry_after.total_seconds() if hasattr(e.retry_after, "total_seconds") else float(e.retry_after)
+                pacer.flood_until = max(pacer.flood_until, time.monotonic() + delay + 0.5)
+            except TimedOut:
+                pacer.flood_until = max(pacer.flood_until, time.monotonic() + 2.0 * (attempt + 1))
+            except Exception as e:
+                log.warning("could not delete message %s: %s", getattr(m, "message_id", "?"), e)
+                return False
+    log.warning("could not delete message %s: Timed out after retries", getattr(m, "message_id", "?"))
+    return False
 
 _REDACT_LOCK = threading.Lock()
 _SENSITIVE: OrderedDict[str, str] = OrderedDict()
@@ -430,12 +458,12 @@ class Status:
     async def _reply(self, text: str) -> Message:
         """Send text as HTML; if Telegram rejects the markup, send it as plain text."""
         try:
-            return await self.reply_to.reply_text(text, parse_mode="HTML")
+            return await self.reply_to.reply_text(text, parse_mode="HTML", allow_sending_without_reply=True)
         except BadRequest as e:
             if "entit" not in str(e).lower():
                 raise
             self._log_warn("status markup rejected, sending plain text: %s", e)
-            return await self.reply_to.reply_text(html_to_plain(text))
+            return await self.reply_to.reply_text(html_to_plain(text), allow_sending_without_reply=True)
 
     async def _edit(self, text: str) -> None:
         try:
@@ -483,6 +511,20 @@ class Status:
             if msg is not None:
                 self.message = msg
                 self.text = to_send
+
+    async def repost(self, text: str, reply_to: Message) -> bool:
+        """Send text as a new reply at the bottom of the chat, then delete the old message."""
+        async with self._msg_lock:
+            old, previous = self.message, self.reply_to
+            self.reply_to = reply_to
+            msg = await self._send_with_retry(text, attempts=2)
+            if msg is None:
+                self.reply_to = previous
+                return False
+            self.message, self.text, self.wanted = msg, text, text
+        if old is not None:
+            await delete_message(old)
+        return True
 
     async def show(self, text: str, final: bool = False) -> None:
         self.wanted = text
@@ -602,6 +644,7 @@ class BoardEntry:
         self.note: str = ""
         self.follow_core = False
         self.stage: Path | None = None
+        self.source: Message | None = None  # the user's message the file came from
 
     @property
     def state(self) -> str:
@@ -656,13 +699,27 @@ class ChatBoard:
         self.sealed = False
         self._task: asyncio.Task | None = None
         self._wake = asyncio.Event()
+        self.latest: Message = reply_to  # the newest user message that fed this board
+        self._reposted_at = 0.0
+        self._deleted: set[int] = set()  # source messages already deleted
+        self._can_delete = True
 
-    def add(self, key: str, name: str, size: int = 0, phase: str = "排队中") -> BoardEntry:
+    def saw(self, msg: Message) -> None:
+        """Note a user message that fed the board, to keep the board below it."""
+        mid, latest = getattr(msg, "message_id", None), getattr(self.latest, "message_id", None)
+        if isinstance(mid, int) and (not isinstance(latest, int) or mid > latest):
+            self.latest = msg
+            self._wake.set()
+
+    def add(self, key: str, name: str, size: int = 0, phase: str = "排队中", source: Message | None = None) -> BoardEntry:
         existing = self._by_key.get(key)
         if existing is not None:
             return existing
         entry = BoardEntry(key, name, size=size)
         entry.phase = phase
+        entry.source = source
+        if source is not None:
+            self.saw(source)
         self.entries.append(entry)
         self._by_key[key] = entry
         if len(self.entries) == 1:
@@ -893,6 +950,44 @@ class ChatBoard:
                 pass
             entry.stage = None
 
+    def _buried(self) -> bool:
+        """Whether a newer user message sits below the board's message."""
+        mid = getattr(self.status.message, "message_id", None)
+        latest = getattr(self.latest, "message_id", None)
+        return isinstance(mid, int) and isinstance(latest, int) and latest > mid
+
+    async def _publish(self, final: bool = False) -> None:
+        """Show the board: edit it in place, or send it anew below newer messages."""
+        text = self.render()
+        if self.status.message is None and not final:
+            await self.status.send_initial(text)
+            return
+        # A move costs two calls (send, delete): in a group space them like two edits.
+        gap = max(REPOST_GAP, 2 * edit_gap(self.chat_id))
+        if self._buried() and (final or time.monotonic() - self._reposted_at >= gap):
+            self._reposted_at = time.monotonic()
+            if await self.status.repost(text, self.latest):
+                return
+        await self.status.show(text, final=final)
+
+    async def _delete_saved_sources(self) -> None:
+        """Delete each user message whose files are all saved to Drive."""
+        if not DELETE_SOURCE or not self._can_delete:
+            return
+        by_message: dict[int, list[BoardEntry]] = {}
+        for e in self.entries:
+            mid = getattr(e.source, "message_id", None)
+            if isinstance(mid, int) and mid not in self._deleted:
+                by_message.setdefault(mid, []).append(e)
+        for mid, entries in by_message.items():
+            if not all(e.state == "done" for e in entries):
+                continue  # a failed file keeps its message, to send it again
+            self._deleted.add(mid)
+            if not await delete_message(entries[0].source) and self.chat_id < 0:
+                # Most likely not an admin here: stop trying for this batch.
+                self._can_delete = False
+                return
+
     async def run(self) -> None:
         # Briefly coalesce rapid bursts (e.g. forwarding 20 files at once) so
         # the very first message already reflects the whole batch.
@@ -909,15 +1004,13 @@ class ChatBoard:
                     break
 
         await self._poll_core()
+        await self._delete_saved_sources()
         if self.all_terminal():
             self._seal()
-            await self.status.show(self.render(), final=True)
+            await self._publish(final=True)
             return
 
-        if self.status.message is None:
-            await self.status.send_initial(self.render())
-        else:
-            await self.status.show(self.render(), final=False)
+        await self._publish()
 
         while True:
             self._wake.clear()
@@ -932,16 +1025,13 @@ class ChatBoard:
                     await asyncio.sleep(0.05)
 
             await self._poll_core()
+            await self._delete_saved_sources()
             if self.all_terminal():
                 self._seal()
-                await self.status.show(self.render(), final=True)
+                await self._publish(final=True)
                 return
 
-            text = self.render()
-            if self.status.message is None:
-                await self.status.send_initial(text)
-            else:
-                await self.status.show(text, final=False)
+            await self._publish()
 
     def _seal(self) -> None:
         self.sealed = True
@@ -958,6 +1048,8 @@ def get_chat_board(reply_to: Message, adopt_status: Status | None = None) -> Cha
     if board is None or board.sealed:
         board = ChatBoard(chat_id, reply_to, status=adopt_status)
         _active_boards[chat_id] = board
+    else:
+        board.saw(reply_to)
     return board
 
 
@@ -1264,7 +1356,7 @@ async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.D
         register_sensitive(name, fallback_id)
         log.warning("file=%s failed to register telegram-link transfer: %s", fallback_id, e)
         board = get_chat_board(msg, adopt_status=adopt_status)
-        entry = board.add(fallback_id, name, size=size)
+        entry = board.add(fallback_id, name, size=size, source=msg)
         entry.state = "failed"
         entry.error = str(e)
         board.ensure_running(context.application.create_task)
@@ -1274,7 +1366,7 @@ async def fetch(client: TelegramClient, m, msg: Message, context: ContextTypes.D
     register_sensitive(name, file_id)
     log.info("file=%s received kind=telegram-link size=%d", file_id, size)
     board = get_chat_board(msg, adopt_status=adopt_status)
-    entry = board.add(file_id, name, size=size, phase="排队中")
+    entry = board.add(file_id, name, size=size, phase="排队中", source=msg)
     board.ensure_running(context.application.create_task)
     # Stage under an opaque UUID path so local errors and ffmpeg logs never leak the filename.
     target_dir = DOWNLOADS / "telegram" / file_id
@@ -1411,7 +1503,7 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         register_sensitive(name, fallback_id)
         log.warning("file=%s failed to register media transfer: %s", fallback_id, e)
         board = get_chat_board(msg)
-        entry = board.add(fallback_id, name, size=size)
+        entry = board.add(fallback_id, name, size=size, source=msg)
         entry.state = "failed"
         entry.error = str(e)
         board.ensure_running(context.application.create_task)
@@ -1421,7 +1513,7 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     register_sensitive(name, file_id)
     log.info("file=%s received kind=media size=%d", file_id, size)
     board = get_chat_board(msg)
-    entry = board.add(file_id, name, size=size, phase="排队中")
+    entry = board.add(file_id, name, size=size, phase="排队中", source=msg)
     board.ensure_running(context.application.create_task)
     # Stage under an opaque UUID path so local errors and ffmpeg logs never leak the filename.
     target_dir = DOWNLOADS / "telegram" / file_id  # message ids repeat across chats
@@ -1661,7 +1753,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception as e:
             log.warning("file=%s failed to queue url transfer: %s", fallback_id, e)
             board = get_chat_board(msg)
-            entry = board.add(fallback_id, url)
+            entry = board.add(fallback_id, url, source=msg)
             entry.state = "failed"
             entry.error = str(e)
             board.ensure_running(context.application.create_task)
@@ -1671,7 +1763,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         register_sensitive(url, file_id)
         log.info("file=%s queued kind=url", file_id)
         board = get_chat_board(msg)
-        entry = board.add(file_id, job.get("name") or url, phase="排队下载")
+        entry = board.add(file_id, job.get("name") or url, phase="排队下载", source=msg)
         entry.follow_core = True
         board.ensure_running(context.application.create_task)
         board.notify()

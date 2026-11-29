@@ -758,5 +758,138 @@ class TestBotDownloadRetries(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(ready_calls), 1)
 
 
+class FakeChat:
+    """A chat whose messages have increasing ids and can be deleted."""
+
+    def __init__(self, chat_id, deletable=True, bad_request=Exception):
+        self.chat_id = chat_id
+        self.next_id = 1
+        self.messages = []
+        self.deleted = []
+        self.deletable = deletable
+        self.bad_request = bad_request
+
+    def message(self, text="", from_bot=False):
+        chat = self
+
+        class FakeMessage:
+            def __init__(self):
+                self.chat_id = chat.chat_id
+                self.message_id = chat.next_id
+                self.text = text
+                self.from_bot = from_bot
+                chat.next_id += 1
+                chat.messages.append(self)
+
+            async def reply_text(self, text, **kwargs):
+                return chat.message(text, from_bot=True)
+
+            async def edit_text(self, text, **kwargs):
+                self.text = text
+
+            async def delete(self):
+                if not chat.deletable and not self.from_bot:
+                    raise chat.bad_request("Message can't be deleted")
+                chat.deleted.append(self.message_id)
+
+        return FakeMessage()
+
+    def live_bot_messages(self):
+        return [m for m in self.messages if m.from_bot and m.message_id not in self.deleted]
+
+
+class TestBoardRepostAndSourceCleanup(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bot = load_bot_module()
+
+    def setUp(self):
+        self.bot._chat_pacers.clear()
+        self.bot._active_boards.clear()
+        self.saved = {k: getattr(self.bot, k) for k in ("SEND_GAP", "EDIT_GAP", "BOARD_COALESCE", "INTERVAL", "REPOST_GAP", "DELETE_SOURCE")}
+        self.bot.SEND_GAP = self.bot.EDIT_GAP = self.bot.BOARD_COALESCE = self.bot.REPOST_GAP = 0.0
+        self.bot.INTERVAL = 0.02
+        self.bot.DELETE_SOURCE = True
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(self.bot, k, v)
+
+    async def test_board_moves_below_new_files_and_deletes_saved_sources(self):
+        chat = FakeChat(9009)
+        first = chat.message("a.mp4")
+        board = self.bot.get_chat_board(first)
+        a = board.add("a", "a.mp4", size=100, source=first)
+        a.state, a.done = "active", 10
+        runner = asyncio.create_task(board.run())
+        await asyncio.sleep(0.06)
+        self.assertEqual([m.message_id for m in chat.live_bot_messages()], [2])
+
+        second = chat.message("b.mp4")  # the user sends another file below the board
+        self.assertIs(self.bot.get_chat_board(second), board)
+        b = board.add("b", "b.mp4", size=100, source=second)
+        b.state, b.done = "active", 50
+        await asyncio.sleep(0.1)
+        live = chat.live_bot_messages()
+        self.assertEqual(len(live), 1, "the old board is deleted once the new one is sent")
+        self.assertGreater(live[0].message_id, second.message_id)
+        self.assertIn(2, chat.deleted)
+        self.assertIn("b.mp4", live[0].text)
+
+        for e in (a, b):
+            e.state, e.remote = "done", f"Telegram/{e.name}"
+        board.notify()
+        await asyncio.wait_for(runner, timeout=2.0)
+        self.assertIn(first.message_id, chat.deleted)
+        self.assertIn(second.message_id, chat.deleted)
+        live = chat.live_bot_messages()
+        self.assertEqual(len(live), 1)
+        self.assertIn("全部完成", live[0].text)
+
+    async def test_failed_files_keep_their_message(self):
+        chat = FakeChat(9010)
+        ok_msg, bad_msg = chat.message("ok.mp4"), chat.message("bad.mp4")
+        board = self.bot.ChatBoard(chat.chat_id, ok_msg)
+        board.add("ok", "ok.mp4", source=ok_msg).state = "done"
+        board.add("bad", "bad.mp4", source=bad_msg).state = "failed"
+        await board._delete_saved_sources()
+        self.assertEqual(chat.deleted, [ok_msg.message_id])
+
+    async def test_album_waits_for_all_its_files(self):
+        chat = FakeChat(9011)
+        link = chat.message("https://t.me/c/1/2")
+        board = self.bot.ChatBoard(chat.chat_id, link)
+        one = board.add("1", "1.jpg", source=link)
+        two = board.add("2", "2.jpg", source=link)
+        one.state, two.state = "done", "active"
+        await board._delete_saved_sources()
+        self.assertEqual(chat.deleted, [])
+        two.state = "done"
+        await board._delete_saved_sources()
+        await board._delete_saved_sources()
+        self.assertEqual(chat.deleted, [link.message_id])
+
+    async def test_group_without_delete_right_stops_trying(self):
+        chat = FakeChat(-1001234567890, deletable=False, bad_request=self.bot.BadRequest)
+        m1, m2 = chat.message("1.mp4"), chat.message("2.mp4")
+        board = self.bot.ChatBoard(chat.chat_id, m1)
+        board.add("1", "1.mp4", source=m1).state = "done"
+        board.add("2", "2.mp4", source=m2).state = "done"
+        with self.assertLogs("crypta-telegram", level="WARNING") as logs:
+            await board._delete_saved_sources()
+        self.assertEqual(len(logs.output), 1, "one refusal, then no more attempts")
+        self.assertFalse(board._can_delete)
+        self.assertEqual(chat.deleted, [])
+
+    async def test_delete_source_can_be_turned_off(self):
+        self.bot.DELETE_SOURCE = False
+        chat = FakeChat(9012)
+        m = chat.message("a.mp4")
+        board = self.bot.ChatBoard(chat.chat_id, m)
+        board.add("a", "a.mp4", source=m).state = "done"
+        await board._delete_saved_sources()
+        self.assertEqual(chat.deleted, [])
+
+
 if __name__ == "__main__":
     unittest.main()

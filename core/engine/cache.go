@@ -98,6 +98,24 @@ func (c *blockCache) has(k blockKey) bool {
 	return ok
 }
 
+// cachedRunLen returns how many consecutive blocks starting at startBlk are
+// currently cached in RAM, capped at maxNeed.
+func (c *blockCache) cachedRunLen(file string, startBlk, maxNeed int64) int64 {
+	if c == nil || maxNeed <= 0 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var n int64
+	for n < maxNeed {
+		if c.items[blockKey{file, startBlk + n}] == nil {
+			break
+		}
+		n++
+	}
+	return n
+}
+
 func (c *blockCache) put(k blockKey, data []byte) {
 	if c == nil || len(data) == 0 || int64(len(data)) > c.max {
 		return

@@ -46,11 +46,21 @@ func TestPlanStartupTail(t *testing.T) {
 		t.Fatalf("tiny plan = %+v", tiny)
 	}
 
-	// Small MP4 (1..10 MiB): split into two halves covering full file in 1 RTT.
+	// Small MP4 (1..4 MiB): split into two halves covering full file in 1 RTT.
 	smallSize := int64(3<<20 + 500<<10)
 	small := planStartupTail(smallSize)
 	if small.midStart != -1 || small.farStart != -1 || small.nearStart <= 0 || small.nearStart%crypt.BlockData != 0 || small.tailStart != small.nearStart {
 		t.Fatalf("small plan = %+v", small)
+	}
+
+	// 4..10 MiB MP4: head + mid + dedicated ~512 KiB EOF tail so tail-moov lands immediately.
+	midSmallSize := int64(9<<20 + 900<<10)
+	midSmall := planStartupTail(midSmallSize)
+	if midSmall.farStart != -1 || midSmall.midStart <= 0 || midSmall.nearStart <= midSmall.midStart || midSmall.tailStart != midSmall.nearStart && midSmall.tailStart != midSmall.midStart {
+		t.Fatalf("4..10 MiB plan = %+v", midSmall)
+	}
+	if midSmall.tailStart != midSmall.midStart || midSmallSize-midSmall.nearStart < 512<<10 || midSmallSize-midSmall.nearStart >= 512<<10+crypt.BlockData {
+		t.Fatalf("4..10 MiB tail window = %d (plan=%+v)", midSmallSize-midSmall.nearStart, midSmall)
 	}
 
 	// Medium MP4 (10..256 MiB): 1 MiB tail window, no mid/far tail.

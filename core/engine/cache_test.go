@@ -238,3 +238,75 @@ func TestSmallRangeReadAheadAvoidsSerialSeekOpens(t *testing.T) {
 		t.Fatalf("12 sequential 64 KiB seek probes triggered %d remote opens, want 1", n)
 	}
 }
+
+func TestLiveStreamDoesNotCloseOverTinyCachedIsland(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "store")
+	files := filepath.Join(dir, "files")
+	os.MkdirAll(files, 0o755)
+
+	// 3 MiB file (48 blocks of 64 KiB).
+	payload := make([]byte, 3<<20)
+	rand.Read(payload)
+	os.WriteFile(filepath.Join(files, "island.mp4"), payload, 0o644)
+
+	fs, err := New(&Config{Backend: "local", LocalRoot: store, Crypt: crypt.Options{Password: "pw"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr := &countingRemote{Remote: fs.R}
+	fs.R = cr
+
+	m, err := NewManager(filepath.Join(dir, "state"), files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.SetFS(fs)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	tr, err := m.Add(Transfer{Kind: KindUpload, Local: "island.mp4", Remote: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, m, tr.ID, StateDone)
+
+	it, err := fs.Stat(ctx, "island.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Warm nonce, clear cache, then plant a 2-block cached island at blocks 10..11.
+	rc0, err := fs.Open(ctx, it, 0, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(rc0)
+	rc0.Close()
+	fs.blocks.clear()
+
+	fk := partFileKey(it)
+	fs.blocks.put(blockKey{fk, 10}, append([]byte(nil), payload[10*(64<<10):11*(64<<10)]...))
+	fs.blocks.put(blockKey{fk, 11}, append([]byte(nil), payload[11*(64<<10):12*(64<<10)]...))
+
+	cr.opens.Store(0)
+	rc, err := fs.Open(ctx, it, 0, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("stream read mismatch: err=%v len=%d", err, len(got))
+	}
+	if n := cr.opens.Load(); n != 1 {
+		t.Fatalf("live stream over 2-block cached island triggered %d remote opens, want 1", n)
+	}
+}

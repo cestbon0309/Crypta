@@ -123,9 +123,12 @@ type startupTailPlan struct {
 
 // planStartupTail sizes the speculative tail-moov window(s) for an MP4 of the
 // given size:
-//   - <= 10 MiB: full-file 1-RTT prefetch (single stream <=1 MiB, two halves
-//     for 1..10 MiB) so fMP4s and small tail-moov files never pay 2-5 serial RTTs.
-//   - <= 256 MiB: 1 MiB tail window.
+//   - <= 1 MiB: single full-file head stream.
+//   - 1..4 MiB: two halves covering the full file in 1 RTT.
+//   - 4..10 MiB: head + mid + dedicated 512 KiB EOF tail so tail-moov lands
+//     immediately without waiting behind 4-5 MiB of middle mdat while still
+//     warming the entire file in 1 RTT for fMP4s and instant seeks.
+//   - 10..256 MiB: 1 MiB tail window.
 //   - 256..768 MiB: 2.5 MiB near-tail + cancellable 6 MiB far-tail (8.5 MiB).
 //   - > 768 MiB: 2.5 MiB near + 4 MiB mid + 4 MiB far (10.5 MiB in 3 parallel
 //     chunks) so 8-10 MiB moov atoms finish in 1 RTT with less mdat ahead.
@@ -133,12 +136,19 @@ func planStartupTail(size int64) startupTailPlan {
 	switch {
 	case size <= 1<<20:
 		return startupTailPlan{nearStart: -1, midStart: -1, farStart: -1, tailStart: -1}
-	case size <= smallMP4FullPrefetchMax:
+	case size <= 4<<20:
 		mid := ((size / 2) / crypt.BlockData) * crypt.BlockData
 		if mid <= 0 {
 			return startupTailPlan{nearStart: -1, midStart: -1, farStart: -1, tailStart: -1}
 		}
 		return startupTailPlan{nearStart: mid, midStart: -1, farStart: -1, tailStart: mid}
+	case size <= smallMP4FullPrefetchMax:
+		nearStart := ((size - 512<<10) / crypt.BlockData) * crypt.BlockData
+		midStart := ((nearStart / 2) / crypt.BlockData) * crypt.BlockData
+		if midStart <= 0 || midStart >= nearStart {
+			return startupTailPlan{nearStart: nearStart, midStart: -1, farStart: -1, tailStart: nearStart}
+		}
+		return startupTailPlan{nearStart: nearStart, midStart: midStart, farStart: -1, tailStart: midStart}
 	case size <= 256<<20:
 		s := max(int64(0), size-1<<20)
 		return startupTailPlan{nearStart: s, midStart: -1, farStart: -1, tailStart: s}
@@ -284,8 +294,8 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 	if shortProbe {
 		switch {
 		case smallFullFile:
-			if tailPlan.nearStart > 0 {
-				headEnd = tailPlan.nearStart
+			if tailPlan.tailStart > 0 {
+				headEnd = tailPlan.tailStart
 			} else {
 				headEnd = it.Size
 			}
@@ -383,10 +393,11 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 				launchRange(headCtx, headEnd, wantEnd-headEnd, false)
 			}
 		case "tail":
-			// Keep up to 1 MiB (blocks 0..15) of initial mdat keyframes on the
-			// head stream so once moov is parsed, playback starts at 0ms from RAM!
+			// Keep up to 1.5 MiB (blocks 0..23) of initial mdat keyframes on
+			// the head stream so both AVPlayer and VLC fallback (which probes
+			// slightly past 1 MiB) start at 0ms from RAM without a 2nd RTT.
 			if shortProbe {
-				maxKeyframeBlk := min(int64(15), (layout.moovOff-1)/crypt.BlockData)
+				maxKeyframeBlk := min(int64(23), (layout.moovOff-1)/crypt.BlockData)
 				setHeadCap(maxKeyframeBlk)
 			} else {
 				headCancel()

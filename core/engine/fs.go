@@ -632,14 +632,22 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 			r.closeRemote()
 		}
 		if r.body != nil && r.cache {
-			// If a parallel prefetcher already populated this block, switch to RAM.
-			if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
-				r.closeRemote()
-				if r.metrics != nil {
-					r.metrics.CacheHits.Add(1)
+			// Only close a live remote stream to switch to RAM when a
+			// substantial contiguous cached run (>= 1 MiB) or the rest of the
+			// request is already cached. Closing a live Drive connection over
+			// a 1-2 block cached island forces a brand-new ~800ms RTT two
+			// blocks later and stalls playback.
+			rem := r.lastBlk - r.curBlk + 1
+			need := min(rem, int64(16))
+			if r.f.blocks.cachedRunLen(r.fileKey, r.curBlk, need) >= need {
+				if data := r.f.blocks.get(blockKey{r.fileKey, r.curBlk}); data != nil {
+					r.closeRemote()
+					if r.metrics != nil {
+						r.metrics.CacheHits.Add(1)
+					}
+					r.setBlock(data)
+					continue
 				}
-				r.setBlock(data)
-				continue
 			}
 		}
 		if r.body == nil {

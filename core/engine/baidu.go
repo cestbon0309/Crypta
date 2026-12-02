@@ -152,7 +152,8 @@ func baiduErr(what, out string, err error) error {
 func (b *Baidu) session(ctx context.Context, id string) (string, error) {
 	home := filepath.Join(b.Home, id)
 	if _, err := os.Stat(filepath.Join(home, "ready")); err == nil {
-		return home, nil
+		// A job that resumes takes the settings of today, not of its start.
+		return home, b.configure(ctx, home)
 	}
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return "", err
@@ -168,6 +169,15 @@ func (b *Baidu) session(ctx context.Context, id string) (string, error) {
 	if err != nil || !strings.Contains(out, "登录成功") {
 		return "", baiduErr("login failed", out, err)
 	}
+	if err := b.configure(ctx, home); err != nil {
+		return "", err
+	}
+	return home, os.WriteFile(filepath.Join(home, "ready"), nil, 0o600)
+}
+
+// configure writes the proxy and the parallel downloads into the settings of
+// a job.
+func (b *Baidu) configure(ctx context.Context, home string) error {
 	set := []string{"config", "set"}
 	if b.Proxy != "" {
 		set = append(set, "-proxy", b.Proxy)
@@ -175,12 +185,16 @@ func (b *Baidu) session(ctx context.Context, id string) (string, error) {
 	if b.MaxParallel > 0 {
 		set = append(set, "-max_parallel", strconv.Itoa(b.MaxParallel))
 	}
-	if len(set) > 2 {
-		if out, err := b.run(ctx, home, set...); err != nil || !strings.Contains(out, "保存配置成功") {
-			return "", baiduErr("settings were not saved", out, err)
-		}
+	if len(set) == 2 {
+		return nil
 	}
-	return home, os.WriteFile(filepath.Join(home, "ready"), nil, 0o600)
+	if out, err := b.run(ctx, home, set...); err != nil || !strings.Contains(out, "保存配置成功") {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return baiduErr("settings were not saved", out, err)
+	}
+	return nil
 }
 
 // baiduTaskState is the state of the offline download id in the table

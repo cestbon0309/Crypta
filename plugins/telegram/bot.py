@@ -2,7 +2,9 @@
 
 Send the bot a file, photo, video or audio and it saves it into the shared
 downloads folder, then asks the Crypta core to encrypt and upload it. Send a
-link and the core downloads it itself. Send the link of a Telegram message and
+link and the core downloads it itself; a Baidu netdisk share link, a magnet
+link or an ed2k link is fetched through the Baidu account set up on the
+server. Send the link of a Telegram message and
 the file in it is fetched with the Telegram account the sender logged in with
 /login, which reaches messages that cannot be forwarded to a bot. The bot only
 talks to the core through its HTTP API, which is all any other download plugin
@@ -34,7 +36,11 @@ TOKEN_FILE = os.environ.get("CRYPTA_ADMIN_TOKEN_FILE", "/data/admin-token")
 DOWNLOADS = Path(os.environ.get("CRYPTA_DOWNLOADS", "/downloads"))
 REMOTE_DIR = os.environ.get("TELEGRAM_REMOTE_DIR", "Telegram")
 ALLOWED = {int(x) for x in re.split(r"[,\s]+", os.environ.get("TELEGRAM_ALLOWED_USERS", "")) if x}
-URL_RE = re.compile(r"https?://\S+")
+URL_RE = re.compile(r"(?:baidu:)?(?:https?|ftp)://\S+|magnet:\?\S+|ed2k://\S+", re.I)
+# A Baidu netdisk share link, and the code that opens it when the text around
+# the link gives it ("提取码: abcd") instead of the link itself (?pwd=abcd).
+BAIDU_SHARE_RE = re.compile(r"^https?://pan\.baidu\.com/(?:s/|share/init\?surl=)", re.I)
+BAIDU_CODE_RE = re.compile(r"提取码\s*[:：]?\s*([0-9A-Za-z]{4})(?![0-9A-Za-z])")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 # The data folder of a self-hosted Bot API server, shared with this container.
 API_DIR = Path(os.environ.get("TELEGRAM_API_DIR", "/var/lib/telegram-bot-api"))
@@ -184,6 +190,7 @@ _RE_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _RE_BOT_TOKEN = re.compile(r"\bbot\d+:[A-Za-z0-9_-]{20,}\b")
 _RE_RAW_TOKEN = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b")
 _RE_URL = re.compile(r"https?://[^\s\"'<>]+")
+_RE_LINK = re.compile(r"(?:magnet:\?|ed2k://|ftp://)[^\s\"'<>]+", re.I)
 _RE_PIKPAK = re.compile(r"pikpak:[^\s\"'<>]+")
 _RE_BOT_API_PATH = re.compile(r"/var/lib/telegram-bot-api/[^\s\"':,)\]]+")
 _RE_DOWNLOAD_PATH = re.compile(
@@ -241,6 +248,17 @@ def register_sensitive(value: str | Path | None, replacement: str) -> None:
         _add_sensitive(esc, replacement)
 
 
+def with_share_code(url: str, text: str) -> str:
+    """A Baidu share link with the code the message gives for it, if it has none."""
+    if not BAIDU_SHARE_RE.match(url) or "pwd=" in url:
+        return url
+    # The code that follows the link belongs to it; else the only one there is.
+    code = BAIDU_CODE_RE.search(text, text.find(url) + len(url)) or BAIDU_CODE_RE.search(text)
+    if not code:
+        return url
+    return f"{url}{'&' if '?' in url else '?'}pwd={code.group(1)}"
+
+
 def sanitize_log_text(text: str) -> str:
     """Scrub filenames, local paths, URLs, and Telegram secrets from log text."""
     if not text:
@@ -260,6 +278,7 @@ def sanitize_log_text(text: str) -> str:
     text = _RE_BOT_TOKEN.sub("bot<redacted>", text)
     text = _RE_RAW_TOKEN.sub("<token>", text)
     text = _RE_URL.sub("<url>", text)
+    text = _RE_LINK.sub("<link>", text)
     text = _RE_PIKPAK.sub("pikpak:<redacted>", text)
     text = _RE_BOT_API_PATH.sub("<bot-api-path>", text)
     text = _RE_DOWNLOAD_PATH.sub("<download-path>", text)
@@ -894,7 +913,7 @@ class ChatBoard:
             log.warning("core unreachable while polling %d transfers: %s", len(watching), e)
             return
         by_id = {j["id"]: j for j in jobs}
-        phases = {"downloading": "下载到服务器", "uploading": "加密上传"}
+        phases = {"downloading": "下载到服务器", "uploading": "加密上传", "saving": "转存到百度网盘", "offline": "百度网盘离线下载"}
         for entry in watching:
             cur = by_id.get(entry.key)
             if cur is None:
@@ -908,6 +927,12 @@ class ChatBoard:
             if cur.get("remote"):
                 register_sensitive(cur["remote"], entry.key)
             st = cur["state"]
+            # A Baidu job ends when its files are on the server: follow the
+            # uploads it queued for them instead.
+            kids = [j for j in jobs if j.get("parent") == entry.key] if st == "done" and cur.get("kind") == "baidu" else []
+            if kids:
+                self._follow_children(entry, kids)
+                continue
             if st == "done":
                 log.info("file=%s transfer completed state=done", entry.key)
                 entry.state = "done"
@@ -930,7 +955,7 @@ class ChatBoard:
                 entry.phase = "已暂停"
             elif st == "queued":
                 entry.state = "queued"
-                entry.phase = "排队上传"
+                entry.phase = "排队下载" if cur.get("kind") == "baidu" else "排队上传"
                 entry.done = None
                 entry.speed = 0
             else:
@@ -940,6 +965,22 @@ class ChatBoard:
                 entry.size = cur.get("size", entry.size)
                 entry.speed = cur.get("speed", 0)
                 entry.shared_total = None
+
+    def _follow_children(self, entry: BoardEntry, kids: list[dict]) -> None:
+        """Replace the entry of a finished Baidu job with one per upload it queued."""
+        first, rest = kids[0], kids[1:]
+        self._by_key.pop(entry.key, None)
+        if self.status.file_id == entry.key:
+            self.status.file_id = first["id"]
+        entry.key = first["id"]
+        self._by_key[entry.key] = entry
+        entry.name = first.get("name") or entry.name
+        entry.size = first.get("size", 0)
+        entry.state, entry.phase, entry.done, entry.speed = "queued", "排队上传", None, 0
+        for kid in rest:
+            e = self.add(kid["id"], kid.get("name") or "文件", size=kid.get("size", 0), phase="排队上传", source=entry.source)
+            e.created_at = entry.created_at
+            e.follow_core = True
 
     @staticmethod
     def _cleanup_stage(entry: BoardEntry) -> None:
@@ -1738,11 +1779,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if uid in logins and update.effective_chat.type == "private":
         await login_step(msg, uid)
         return
-    urls = URL_RE.findall(msg.text or "")
+    text = msg.text or ""
+    urls = URL_RE.findall(text)
     if not urls:
-        await msg.reply_text("没有找到链接。发文件或 http(s) 链接给我。")
+        await msg.reply_text("没有找到链接。发文件、http(s) 链接、百度网盘分享链接（带提取码）、磁力链接或 ed2k 链接给我。")
         return
     for url in urls:
+        url = with_share_code(url, text)
         if link := LINK_RE.match(url):
             await on_link(msg, context, uid, link)
             continue

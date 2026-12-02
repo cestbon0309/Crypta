@@ -37,6 +37,21 @@ POST /api/transfers
 
 核心用 pikpakcli 把它下载到 `/downloads/pikpak/`，再给里面每个文件各建一个上传任务，文件夹结构保持不变。
 
+经百度网盘下载的链接也用同一个接口（服务器要先在 `.env` 里填 `BAIDU_COOKIES`，或 `BAIDU_BDUSS` 和 `BAIDU_STOKEN`）：
+
+```http
+POST /api/transfers
+{"kind": "url", "url": "https://pan.baidu.com/s/1xxxxxxx?pwd=abcd", "remote": "Downloads"}
+{"kind": "url", "url": "magnet:?xt=urn:btih:…", "remote": "Downloads"}
+{"kind": "url", "url": "ed2k://|file|name|size|hash|/", "remote": "Downloads"}
+{"kind": "url", "url": "baidu:https://example.com/file.zip", "remote": "Downloads"}
+```
+
+- 百度分享链接必须带 4 位提取码，写成 `?pwd=abcd`，或者在链接后面跟「提取码: abcd」。
+- `magnet:`、`ed2k://`、`ftp://` 链接交给百度网盘离线下载；`http(s)` 直链默认由核心自己下载，前面加 `baidu:` 才走百度离线下载。
+- 任务的 `kind` 是 `baidu`，`phase` 依次是 `saving`（转存分享）或 `offline`（百度离线下载中），然后 `downloading`。核心用 BaiduPCS-Go 把文件放进网盘的 `/crypta/任务ID/`，下载到 `/downloads/baidu/`，再给每个文件各建一个上传任务（它们的 `parent` 是这个任务的 ID），最后把网盘里的这个文件夹删掉（进回收站）。
+- `GET /api/status` 的 `baidu` 说明服务器有没有启用它。
+
 插件自己下载要花时间的话，可以先把任务挂出来，让下载进度也显示在 App 和进度网页里：
 
 ```http

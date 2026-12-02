@@ -23,7 +23,7 @@ struct TransferRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: t.kind == "download" ? "arrow.down.circle" : (t.kind == "url" || t.kind == "pikpak" ? "link.circle" : "arrow.up.circle"))
+            Image(systemName: t.kind == "download" ? "arrow.down.circle" : (t.kind == "url" || t.kind == "pikpak" || t.kind == "baidu" ? "link.circle" : "arrow.up.circle"))
                 .font(.title2)
                 .foregroundStyle(t.state == "failed" ? .red : (t.state == "done" ? .green : .accentColor))
             VStack(alignment: .leading, spacing: 4) {
@@ -205,7 +205,7 @@ struct ServerJobsView: View {
     private var jobList: some View {
         List {
             Section {
-                TextField("下载链接 https://… 或 pikpak:/网盘路径", text: $link)
+                TextField("https://…、pikpak:/路径、magnet:、ed2k://、百度分享链接", text: $link)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 TextField("保存到（网盘内文件夹，可留空）", text: $folder)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -221,9 +221,12 @@ struct ServerJobsView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    /// A link, or a file or folder of the PikPak account set up on the server.
+    /// A link, a file or folder of the PikPak account set up on the server, or
+    /// a link the server fetches through Baidu netdisk.
     private static func accepts(_ link: String) -> Bool {
-        link.hasPrefix("pikpak:") && link.count > 7 || URL(string: link)?.scheme?.hasPrefix("http") == true
+        let low = link.lowercased()
+        if ["magnet:?", "ed2k://", "ftp://", "baidu:"].contains(where: { low.hasPrefix($0) && low.count > $0.count }) { return true }
+        return link.hasPrefix("pikpak:") && link.count > 7 || URL(string: link)?.scheme?.hasPrefix("http") == true || low.contains("pan.baidu.com/")
     }
 
     private func add() {

@@ -20,6 +20,11 @@ services:
       PIKPAK_USERNAME: ${PIKPAK_USERNAME:-}
       PIKPAK_PASSWORD: ${PIKPAK_PASSWORD:-}
       PIKPAK_PROXY: ${PIKPAK_PROXY:-}
+      BAIDU_COOKIES: ${BAIDU_COOKIES:-}
+      BAIDU_BDUSS: ${BAIDU_BDUSS:-}
+      BAIDU_STOKEN: ${BAIDU_STOKEN:-}
+      BAIDU_PROXY: ${BAIDU_PROXY:-}
+      BAIDU_MAX_PARALLEL: ${BAIDU_MAX_PARALLEL:-}
       TZ: ${TZ:-UTC}
     volumes:
       - ${RCLONE_CONF:-./rclone.conf}:/config/rclone.conf:ro

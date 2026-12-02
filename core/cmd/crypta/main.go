@@ -108,11 +108,28 @@ func serve() error {
 	}
 	store := &auth.Store{Path: filepath.Join(stateDir, "auth.json")}
 	admin := adminToken()
+	if cookies, bduss := os.Getenv("BAIDU_COOKIES"), os.Getenv("BAIDU_BDUSS"); cookies != "" || bduss != "" {
+		if bin, err := exec.LookPath("BaiduPCS-Go"); err != nil {
+			fmt.Fprintln(os.Stderr, "crypta: a Baidu account is set but BaiduPCS-Go is not installed; Baidu downloads are off")
+		} else if tm.Baidu, err = engine.NewBaidu(bin, filepath.Join(stateDir, "baidu"), cookies, bduss, os.Getenv("BAIDU_STOKEN")); err != nil {
+			return err
+		} else {
+			tm.Baidu.Proxy = os.Getenv("BAIDU_PROXY")
+			if v := os.Getenv("BAIDU_MAX_PARALLEL"); v != "" {
+				n, err := strconv.Atoi(v)
+				if err != nil || n < 1 || n > 20 {
+					return fmt.Errorf("BAIDU_MAX_PARALLEL must be a number from 1 to 20, got %q", v)
+				}
+				tm.Baidu.MaxParallel = n
+			}
+		}
+	}
 	srv := &api.Server{
 		Transfers: tm,
 		LocalRoot: downloads,
 		Dashboard: true,
 		PikPak:    tm.PikPak != nil,
+		Baidu:     tm.Baidu != nil,
 		Auth:      func(t string) bool { return api.SameToken(t, admin) || store.Valid(t) },
 		Extra: func(mux *http.ServeMux, s *api.Server) {
 			// The only unauthenticated call: trade a one-time code for a

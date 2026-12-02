@@ -42,6 +42,9 @@ type Server struct {
 	Dashboard bool
 	// PikPak tells clients that pikpak:/path jobs are accepted.
 	PikPak bool
+	// Baidu tells clients that links fetched through Baidu netdisk (share,
+	// magnet, ed2k) are accepted.
+	Baidu bool
 	// Extra routes (pairing on the server, setup on the phone).
 	Extra func(mux *http.ServeMux, s *Server)
 
@@ -124,7 +127,7 @@ func decode(r *http.Request, v any) error {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", s.Authed(func(w http.ResponseWriter, r *http.Request) {
-		JSON(w, 200, map[string]any{"configured": s.FS() != nil, "pikpak": s.PikPak})
+		JSON(w, 200, map[string]any{"configured": s.FS() != nil, "pikpak": s.PikPak, "baidu": s.Baidu})
 	}))
 	mux.HandleFunc("GET /api/list", s.withFS(func(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 		items, err := fs.List(r.Context(), r.URL.Query().Get("path"), r.URL.Query().Get("fresh") == "1")

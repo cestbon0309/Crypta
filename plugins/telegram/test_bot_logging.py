@@ -135,6 +135,20 @@ class TestBotLogRedaction(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, out, f"leaked {forbidden!r} in:\n{out}")
 
+    def test_finds_baidu_links_and_their_code(self):
+        text = "通过网盘分享的文件：a.mkv\n链接: https://pan.baidu.com/s/1AbC_d-9 提取码: x1Y2\nmagnet:?xt=urn:btih:abc&dn=a.mkv ed2k://|file|a.mkv|12|ABCDEF|/ baidu:https://example.com/a.zip"
+        urls = [self.bot.with_share_code(u, text) for u in self.bot.URL_RE.findall(text)]
+        self.assertEqual(urls, [
+            "https://pan.baidu.com/s/1AbC_d-9?pwd=x1Y2",
+            "magnet:?xt=urn:btih:abc&dn=a.mkv",
+            "ed2k://|file|a.mkv|12|ABCDEF|/",
+            "baidu:https://example.com/a.zip",
+        ])
+        self.assertEqual(self.bot.with_share_code("https://pan.baidu.com/s/1AbC?pwd=abcd", "提取码: zzzz"), "https://pan.baidu.com/s/1AbC?pwd=abcd")
+        self.assertEqual(self.bot.with_share_code("https://example.com/a", "提取码: zzzz"), "https://example.com/a")
+        out = self.bot.sanitize_log_text("failed magnet:?xt=urn:btih:abc&dn=secret.mkv")
+        self.assertNotIn("secret", out)
+
     def test_preserves_uuid_staging_path_redacts_named_download_path(self):
         fid = str(uuid.uuid4())
         text = (
@@ -444,6 +458,34 @@ class TestBotConcurrencyAndStatus(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已加密保存", rendered)
         self.assertIn("<code>/Telegram/movie.mkv</code>", rendered)
         self.assertIn("3.0 GB · 用时 4分12秒 · 平均", rendered)
+
+    def test_baidu_job_is_followed_into_its_uploads(self):
+        class FakeIncoming:
+            chat_id = 7007
+
+        jobs = [{"id": "p", "kind": "baidu", "state": "running", "phase": "offline", "name": "磁力链接"}]
+
+        async def fake_core(method, path, body=None):
+            return {"transfers": jobs}
+
+        real, self.bot.core = self.bot.core, fake_core
+        self.addCleanup(setattr, self.bot, "core", real)
+        board = self.bot.ChatBoard(7007, FakeIncoming())
+        board.add("p", "磁力链接").follow_core = True
+        asyncio.run(board._poll_core())
+        self.assertEqual(board.entries[0].phase, "百度网盘离线下载")
+        jobs[0]["state"] = "done"
+        jobs += [
+            {"id": "k1", "kind": "upload", "parent": "p", "state": "running", "phase": "uploading", "name": "e1.mkv", "size": 10, "done": 5},
+            {"id": "k2", "kind": "upload", "parent": "p", "state": "queued", "name": "e2.mkv", "size": 20},
+        ]
+        asyncio.run(board._poll_core())
+        self.assertEqual([(e.key, e.name, e.is_terminal) for e in board.entries], [("k1", "e1.mkv", False), ("k2", "e2.mkv", False)])
+        for j in jobs:
+            j["state"], j["remote"] = "done", "Telegram/" + j["name"]
+        asyncio.run(board._poll_core())
+        self.assertTrue(board.all_terminal())
+        self.assertEqual(board.entries[1].remote, "Telegram/e2.mkv")
 
 
 class TestBotDownloadRetries(unittest.IsolatedAsyncioTestCase):

@@ -15,6 +15,18 @@ RUN case "${TARGETARCH:-$(go env GOARCH)}" in \
  && wget -qO /tmp/pikpakcli.tar.gz "https://github.com/52funny/pikpakcli/releases/download/v0.23/pikpakcli_Linux_$f.tar.gz" \
  && echo "$sum  /tmp/pikpakcli.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/pikpakcli.tar.gz -C /out pikpakcli
+# BaiduPCS-Go fetches share, magnet and ed2k links through Baidu netdisk. Same
+# two architectures; elsewhere the image is built without it.
+RUN case "${TARGETARCH:-$(go env GOARCH)}" in \
+      amd64) sum=b5f51388b510433668ca22fa5a1cb8840fb4d9725c5edc830554645010a62339 ;; \
+      arm64) sum=d3568749f6475f9409b2d395466fa495133ca97f0582dbb15649a7074ed0b7fc ;; \
+      *) echo "no BaiduPCS-Go build for this architecture, Baidu netdisk is left out" >&2; exit 0 ;; \
+    esac \
+ && f="BaiduPCS-Go-v4.0.2-linux-${TARGETARCH:-$(go env GOARCH)}" \
+ && wget -qO /tmp/baidupcs.zip "https://github.com/qjfoidnh/BaiduPCS-Go/releases/download/v4.0.2/$f.zip" \
+ && echo "$sum  /tmp/baidupcs.zip" | sha256sum -c - \
+ && unzip -q /tmp/baidupcs.zip "$f/BaiduPCS-Go" -d /tmp \
+ && install -m 0755 "/tmp/$f/BaiduPCS-Go" /out/BaiduPCS-Go
 
 FROM alpine:3.21
 # ffmpeg makes the thumbnails of the pictures and videos the server uploads.

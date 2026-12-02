@@ -85,7 +85,7 @@ func (m *Manager) pull(ctx context.Context, t *Transfer) error {
 			case <-stop:
 				return
 			case <-time.After(time.Second):
-				_, size, _ := pulled(dir)
+				_, size, _ := pulled(dir, ".pikpakclidownload")
 				pr.set(size, false)
 			}
 		}
@@ -95,7 +95,7 @@ func (m *Manager) pull(ctx context.Context, t *Transfer) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	files, size, partial := pulled(dir)
+	files, size, partial := pulled(dir, ".pikpakclidownload")
 	// pikpakcli exits with 0 whatever happened.
 	if err != nil || partial || len(files) == 0 || strings.Contains(strings.ToLower(out.String()), "failed") {
 		msg := strings.Join(strings.Fields(out.String()), " ")
@@ -109,8 +109,18 @@ func (m *Manager) pull(ctx context.Context, t *Transfer) error {
 		}
 		return errors.New("pikpakcli: " + msg)
 	}
+	if err := m.handOver(t, dir, dir, files); err != nil {
+		return err
+	}
+	m.update(t, func() { t.Size = size })
+	return nil
+}
+
+// handOver queues an upload for each of files, which the job t fetched to
+// dir, keeping the folders they are in below root.
+func (m *Manager) handOver(t *Transfer, dir, root string, files []string) error {
 	for _, f := range files {
-		rel, _ := filepath.Rel(dir, f)
+		rel, _ := filepath.Rel(root, f)
 		staged := filepath.Join(dir, newUUID())
 		if err := os.Rename(f, staged); err != nil {
 			return err
@@ -122,13 +132,13 @@ func (m *Manager) pull(ctx context.Context, t *Transfer) error {
 			Name:         filepath.Base(f),
 			Remote:       path.Join(t.Remote, path.Dir(filepath.ToSlash(rel))),
 			DeleteSource: true,
+			Parent:       t.ID,
 		})
 		if err != nil {
 			return err
 		}
-		log.Printf("file=%s pikpak queued child=%s", t.ID, child.ID)
+		log.Printf("file=%s %s queued child=%s", t.ID, t.Kind, child.ID)
 	}
-	m.update(t, func() { t.Size = size })
 	return nil
 }
 
@@ -143,13 +153,14 @@ func pruneEmptyUnder(root, start string) {
 	}
 }
 
-// pulled lists the files under dir; partial says that some are unfinished.
-func pulled(dir string) (files []string, size int64, partial bool) {
+// pulled lists the files under dir; partial says that some are unfinished,
+// which files with the name ending suffix mark.
+func pulled(dir, suffix string) (files []string, size int64, partial bool) {
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
 			return nil
 		}
-		if strings.HasSuffix(p, ".pikpakclidownload") {
+		if strings.HasSuffix(p, suffix) {
 			partial = true
 			return nil
 		}
@@ -162,12 +173,9 @@ func pulled(dir string) (files []string, size int64, partial bool) {
 	return
 }
 
-// prune removes the folders an uploaded PikPak file leaves empty.
+// prune removes the folders an uploaded PikPak or Baidu file leaves empty.
 func (m *Manager) prune(file string) {
-	root := filepath.Join(m.filesDir, "pikpak")
-	for dir := filepath.Dir(file); strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
-		if os.Remove(dir) != nil {
-			return
-		}
+	for _, root := range []string{filepath.Join(m.filesDir, "pikpak"), filepath.Join(m.filesDir, "baidu")} {
+		pruneEmptyUnder(root, filepath.Dir(file))
 	}
 }

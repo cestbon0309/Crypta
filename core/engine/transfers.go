@@ -33,6 +33,7 @@ const (
 	KindDownload = "download" // encrypted folder -> local file
 	KindURL      = "url"      // http(s) link -> local disk -> encrypted folder
 	KindPikPak   = "pikpak"   // PikPak file or folder -> local disk -> one upload per file
+	KindBaidu    = "baidu"    // link -> Baidu netdisk -> local disk -> one upload per file
 
 	StateQueued   = "queued"
 	StateRunning  = "running"
@@ -78,10 +79,14 @@ type Part struct {
 // Transfer is one job. It is persisted after every chunk so that a killed
 // process continues where it stopped.
 type Transfer struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	State  string `json:"state"`
-	Phase  string `json:"phase,omitempty"` // "downloading" or "uploading" for url jobs
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	State string `json:"state"`
+	Phase string `json:"phase,omitempty"` // "downloading" or "uploading" for url jobs
+	// Parent is the PikPak or Baidu job that fetched the file of an upload.
+	Parent string `json:"parent,omitempty"`
+	// Baidu is the last step a Baidu job finished.
+	Baidu  string `json:"baidu,omitempty"`
 	Source string `json:"source,omitempty"`
 	// Local is relative to the files directory unless absolute.
 	Local        string    `json:"local,omitempty"`
@@ -149,7 +154,9 @@ type Manager struct {
 	AllowPrivateURLs bool
 	// PikPak enables jobs that fetch from a PikPak account.
 	PikPak *PikPak
-	wg     sync.WaitGroup
+	// Baidu enables jobs that fetch links through a Baidu netdisk account.
+	Baidu *Baidu
+	wg    sync.WaitGroup
 }
 
 func publicOnly(network, address string, _ syscall.RawConn) error {
@@ -239,7 +246,8 @@ func (m *Manager) schedule(ctx context.Context) {
 	for _, t := range m.items {
 		switch t.State {
 		case StateRunning:
-			if !t.External {
+			// Waiting for Baidu to fetch a link takes no worker.
+			if !t.External && !(t.Kind == KindBaidu && t.Phase == PhaseOffline) {
 				running++
 			}
 		case StateQueued:
@@ -282,6 +290,8 @@ func (m *Manager) run(ctx context.Context, t *Transfer, fs *FS) {
 		}
 	case KindPikPak:
 		err = m.pull(ctx, t)
+	case KindBaidu:
+		err = m.fetchBaidu(ctx, t)
 	default:
 		err = fmt.Errorf("unknown kind %q", t.Kind)
 	}
@@ -346,6 +356,12 @@ func (m *Manager) cleanup(t *Transfer) {
 	}
 	if t.Kind == KindPikPak && t.State == StateCanceled {
 		os.RemoveAll(m.pikpakDir(t.ID))
+	}
+	if t.Kind == KindBaidu {
+		if t.State == StateCanceled {
+			os.RemoveAll(m.baiduDir(t.ID))
+		}
+		go m.forgetBaidu(t.ID, t.Baidu)
 	}
 	if t.Kind == KindDownload && t.State == StateCanceled {
 		os.Remove(m.abs(t.Local) + ".part")
@@ -1109,7 +1125,9 @@ func newID() string {
 // Add queues a transfer. For uploads Remote is the destination folder and
 // the file keeps its name (or Name, if set); for downloads Remote is the
 // file and Local the destination; for URL jobs Remote is the folder. A URL
-// of the form pikpak:/path fetches that file or folder from PikPak.
+// of the form pikpak:/path fetches that file or folder from PikPak. A Baidu
+// share link, a magnet, ed2k or ftp link, and any link after "baidu:" is
+// fetched through Baidu netdisk.
 func (m *Manager) Add(t Transfer) (*Transfer, error) {
 	t.ID, t.State, t.CreatedAt, t.Done = newID(), StateQueued, time.Now(), 0
 	if src, ok := strings.CutPrefix(t.URL, "pikpak:"); ok && t.Kind == KindURL {
@@ -1124,6 +1142,22 @@ func (m *Manager) Add(t Transfer) (*Transfer, error) {
 		t.Remote = Clean(t.Remote)
 		if t.Name == "" {
 			t.Name = path.Base(src)
+		}
+	}
+	if t.Kind == KindURL {
+		src, name, ok, err := baiduSource(t.URL)
+		if ok && m.Baidu == nil {
+			return nil, errors.New("Baidu netdisk is not set up on this server")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			t.Kind, t.URL, t.Source, t.Local, t.Baidu = KindBaidu, "", src, "", ""
+			t.Remote = Clean(t.Remote)
+			if t.Name == "" {
+				t.Name = name
+			}
 		}
 	}
 	switch t.Kind {
@@ -1156,6 +1190,10 @@ func (m *Manager) Add(t Transfer) (*Transfer, error) {
 	case KindPikPak:
 		if t.Source == "" {
 			return nil, errors.New("a PikPak path is required")
+		}
+	case KindBaidu:
+		if t.Source == "" {
+			return nil, errors.New("a link is required")
 		}
 	case KindURL:
 		u, err := url.Parse(t.URL)

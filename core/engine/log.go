@@ -22,6 +22,7 @@ var (
 
 	reLogURL     = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	reLogPikPak  = regexp.MustCompile(`pikpak:[^\s"'<>]+`)
+	reLogLink    = regexp.MustCompile(`(?i)(?:magnet:\?|ed2k://|ftp://)[^\s"'<>]+`)
 	reLogWinPath = regexp.MustCompile(`[A-Za-z]:\\[^\s"':,)\]]+`)
 	// Match absolute Unix paths preceded by start-of-string or a delimiter,
 	// avoiding false positives inside tokens like "HTTP/1.1".
@@ -162,6 +163,7 @@ func redactString(s, fileID string, sensitive ...string) string {
 	// Defense-in-depth: scrub any remaining URLs, PikPak paths, or filesystem paths.
 	out = reLogURL.ReplaceAllString(out, "<url>")
 	out = reLogPikPak.ReplaceAllString(out, "pikpak:<redacted>")
+	out = reLogLink.ReplaceAllString(out, "<link>")
 	out = reLogWinPath.ReplaceAllString(out, "<path>")
 	out = reLogUnixPath.ReplaceAllStringFunc(out, func(m string) string {
 		sub := reLogUnixPath.FindStringSubmatch(m)
@@ -227,6 +229,11 @@ func redactTransferError(m *Manager, t *Transfer, err error) string {
 		default:
 			return "pikpakcli: download failed"
 		}
+	}
+	// BaiduPCS-Go prints the names of the files it handles as well.
+	if t != nil && t.Kind == KindBaidu && strings.HasPrefix(err.Error(), "BaiduPCS-Go: ") {
+		what, _, _ := strings.Cut(strings.TrimPrefix(err.Error(), "BaiduPCS-Go: "), ":")
+		return "BaiduPCS-Go: " + what
 	}
 	if t == nil {
 		return redactError(err, "")

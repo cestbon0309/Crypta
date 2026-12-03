@@ -130,8 +130,9 @@ func (m *Manager) tidy(ctx context.Context, t *Transfer) error {
 	m.mu.Unlock()
 	if own {
 		// Next to the file it replaces: the work directory may be on
-		// another volume, where a rename would not work.
-		out = m.abs(local) + ".tidy"
+		// another volume, where a rename would not work. The job's id keeps
+		// the name off any file that is already there.
+		out = m.abs(local) + "." + id + ".tidy"
 	}
 	if !m.Remux || format == "" || state != "" || started {
 		return nil

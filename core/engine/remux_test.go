@@ -38,7 +38,7 @@ func TestRemuxBeforeUpload(t *testing.T) {
 	av := []string{"-f", "lavfi", "-i", "testsrc=s=320x180:d=4", "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-f", "lavfi", "-i", "sine=frequency=880:duration=4",
 		"-map", "0", "-map", "1", "-map", "2", "-pix_fmt", "yuv420p", "-c:a", "aac"}
 	for _, args := range [][]string{
-		append(append([]string{}, av...), "tail.mp4"),
+		append(append([]string{}, av...), "-f", "mp4", "staged"),
 		append(append([]string{}, av...), "kept.mov"),
 		append(append([]string{}, av...), "-movflags", "+faststart", "fine.mp4"),
 	} {
@@ -51,10 +51,12 @@ func TestRemuxBeforeUpload(t *testing.T) {
 	os.WriteFile(filepath.Join(files, "broken.mp4"), []byte("not a video"), 0o644)
 	os.WriteFile(filepath.Join(files, "notes.txt"), []byte("hello"), 0o644)
 	want := map[string][]byte{}
-	for _, name := range []string{"tail.mp4", "kept.mov", "fine.mp4", "broken.mp4", "notes.txt"} {
+	for _, name := range []string{"kept.mov", "fine.mp4", "broken.mp4", "notes.txt"} {
 		want[name], _ = os.ReadFile(filepath.Join(files, name))
 	}
-	if need, err := needsRemux(filepath.Join(files, "tail.mp4")); err != nil || !need {
+	// As a fetched file is: staged under a name without an extension.
+	want["tail.mp4"], _ = os.ReadFile(filepath.Join(files, "staged"))
+	if need, err := needsRemux(filepath.Join(files, "staged")); err != nil || !need {
 		t.Fatalf("tail.mp4: need=%v err=%v", need, err)
 	}
 	if need, err := needsRemux(filepath.Join(files, "fine.mp4")); err != nil || need {
@@ -89,7 +91,11 @@ func TestRemuxBeforeUpload(t *testing.T) {
 		return data
 	}
 	for name, del := range map[string]bool{"tail.mp4": true, "kept.mov": false, "fine.mp4": true, "broken.mp4": true, "notes.txt": true} {
-		tr, err := m.Add(Transfer{Kind: KindUpload, Local: name, Remote: "media", DeleteSource: del})
+		local := name
+		if name == "tail.mp4" {
+			local = "staged"
+		}
+		tr, err := m.Add(Transfer{Kind: KindUpload, Local: local, Name: name, Remote: "media", DeleteSource: del})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,8 +113,8 @@ func TestRemuxBeforeUpload(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(files, "kept.mov")); !bytes.Equal(b, want["kept.mov"]) {
 		t.Fatal("kept.mov was changed on disk")
 	}
-	if _, err := os.Stat(filepath.Join(files, "tail.mp4")); !os.IsNotExist(err) {
-		t.Fatalf("tail.mp4 not deleted: %v", err)
+	if _, err := os.Stat(filepath.Join(files, "staged")); !os.IsNotExist(err) {
+		t.Fatalf("staged file not deleted: %v", err)
 	}
 	for _, name := range []string{"tail.mp4", "kept.mov"} {
 		data := stored(name)
@@ -163,7 +169,7 @@ func TestNoRemuxByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := &Transfer{ID: "x", Kind: KindUpload, Local: "tail.mp4"}
+	tr := &Transfer{ID: "x", Kind: KindUpload, Local: "tail.mp4", Name: "tail.mp4"}
 	if err := m.tidy(context.Background(), tr); err != nil || tr.Tidy != "" || tr.Phase != "" {
 		t.Fatalf("err=%v tidy=%q phase=%q", err, tr.Tidy, tr.Phase)
 	}

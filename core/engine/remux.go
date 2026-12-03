@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -86,7 +87,17 @@ func needsRemux(file string) (bool, error) {
 
 // tidyPath is where the rewritten copy of t's file is kept until the job ends.
 func (m *Manager) tidyPath(t *Transfer) string {
-	return filepath.Join(m.workDir, t.ID, "tidy"+strings.ToLower(filepath.Ext(t.Local)))
+	return filepath.Join(m.workDir, t.ID, "tidy"+remuxExt(t))
+}
+
+// remuxExt is the extension of the name t's file is stored under: a file
+// that was fetched is staged under a name without one.
+func remuxExt(t *Transfer) string {
+	name := t.Name
+	if name == "" {
+		name = path.Base(t.Remote)
+	}
+	return strings.ToLower(path.Ext(name))
 }
 
 // source is the file an upload sends: the rewritten copy when there is one.
@@ -112,10 +123,11 @@ func (m *Manager) tidy(ctx context.Context, t *Transfer) error {
 	m.mu.Lock()
 	local, id, state := t.Local, t.ID, t.Tidy
 	started := t.Session != "" || len(t.Parts) > 0
-	drop := t.DeleteSource && t.Kind == KindUpload
+	// The file is the job's own: fetched for it, or deleted once stored.
+	own := t.DeleteSource && t.Kind == KindUpload || t.Kind == KindURL
 	out := m.tidyPath(t)
+	format := remuxFormats[remuxExt(t)]
 	m.mu.Unlock()
-	format := remuxFormats[strings.ToLower(filepath.Ext(local))]
 	if !m.Remux || format == "" || state != "" || started {
 		return nil
 	}
@@ -177,10 +189,12 @@ func (m *Manager) tidy(ctx context.Context, t *Transfer) error {
 		m.mu.Unlock()
 		return skip("ffmpeg: " + redactTransferError(m, &snap, fmt.Errorf("%s", said)))
 	}
-	m.update(t, func() { t.Tidy = tidyDone })
-	if drop {
-		os.Remove(src)
+	// A file of the job's own is replaced, so that no second copy is kept
+	// while it is uploaded and a canceled job leaves what it would have.
+	if own {
+		os.Rename(out, src)
 	}
+	m.update(t, func() { t.Tidy = tidyDone })
 	log.Printf("file=%s remux done duration=%s", id, time.Since(started0).Round(time.Millisecond))
 	return nil
 }

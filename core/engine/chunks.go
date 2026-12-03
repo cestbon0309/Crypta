@@ -213,6 +213,14 @@ func (p *partsReader) Read(b []byte) (int, error) {
 	}
 }
 
+// Linger is Close that lets the current part's remote stream linger.
+func (p *partsReader) Linger() {
+	if l, ok := p.cur.(interface{ Linger() }); ok {
+		l.Linger()
+		p.cur = nil
+	}
+}
+
 func (p *partsReader) Close() error {
 	if p.cur != nil {
 		return p.cur.Close()

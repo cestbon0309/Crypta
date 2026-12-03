@@ -191,12 +191,28 @@ func (f *FS) PrefetchStartup(ctx context.Context, it *Item, shortProbe bool) {
 
 	// Short cooldown per file so rapid repeat probes (e.g. AVPlayer's 0-1 then 0-65535)
 	// don't spawn duplicate waves.
+	// A playback session (sid) gets one startup wave: the player re-requests
+	// offset 0 mid-playback, and by then block 0 may have left the cache.
+	sidKey := ""
+	if sid := TraceSID(ctx); sid != "" {
+		sidKey = "sid:" + sid + ":" + part0Key
+	}
 	f.mu.Lock()
 	if at, ok := f.startupFlights[part0Key]; ok && time.Since(at) < 4*time.Second {
 		f.mu.Unlock()
 		return
 	}
+	if _, ok := f.startupFlights[sidKey]; ok && sidKey != "" {
+		f.mu.Unlock()
+		return
+	}
+	if len(f.startupFlights) > 256 {
+		clear(f.startupFlights)
+	}
 	f.startupFlights[part0Key] = time.Now()
+	if sidKey != "" {
+		f.startupFlights[sidKey] = time.Now()
+	}
 	f.mu.Unlock()
 
 	fileID := TraceFileID(it.Path)

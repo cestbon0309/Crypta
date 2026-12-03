@@ -440,7 +440,9 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 	if start == 0 && it.Size > 512<<10 && engine.IsMP4Name(it.Name) {
 		fs.PrefetchStartup(ctx, it, length <= 64<<10)
 	}
-	pctx, pcancel := context.WithCancel(ctx)
+	// Detached from the request: after a client abort the handler decides
+	// whether the remote stream is cancelled or left to linger.
+	pctx, pcancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer pcancel()
 	openStart := time.Now()
 	rc, err := fs.Open(pctx, it, start, length)
@@ -459,13 +461,17 @@ func (s *Server) file(w http.ResponseWriter, r *http.Request, fs *engine.FS) {
 	// Async read-ahead for streaming ranges (>512 KiB) keeps up to 4 MiB
 	// decrypted ahead of the player so loopback playback starts faster and
 	// rides through brief network jitter.
+	var pr *prefetchReader
 	if usePrefetch {
-		pr := newPrefetchReader(rc, pcancel, 64<<10, 64)
+		pr = newPrefetchReader(rc, pcancel, 64<<10, 64)
 		defer pr.Close()
 		src = pr
 	}
 	cw := &countingWriter{w: w, n: &s.streamBytes, started: t0}
 	io.Copy(cw, src)
+	if l, ok := rc.(interface{ Linger() }); ok && r.Context().Err() != nil && (pr == nil || pr.stop(2*time.Second)) {
+		l.Linger()
+	}
 	totalMs := time.Since(t0).Milliseconds()
 	speedKBps := int64(0)
 	if totalMs > 0 {
@@ -501,6 +507,7 @@ type prefetchReader struct {
 	ch     chan prefetchChunk
 	cancel context.CancelFunc
 	done   chan struct{}
+	exited chan struct{}
 	cur    []byte
 	err    error
 	closed bool
@@ -511,8 +518,10 @@ func newPrefetchReader(rc io.Reader, cancel context.CancelFunc, chunkSize, slots
 		ch:     make(chan prefetchChunk, slots),
 		cancel: cancel,
 		done:   make(chan struct{}),
+		exited: make(chan struct{}),
 	}
 	go func() {
+		defer close(pr.exited)
 		defer close(pr.ch)
 		for {
 			buf := make([]byte, chunkSize)
@@ -555,12 +564,28 @@ func (p *prefetchReader) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
+// stop ends the read-ahead without cancelling the source and reports whether
+// the reading goroutine has let go of it within d.
+func (p *prefetchReader) stop(d time.Duration) bool {
+	if !p.closed {
+		p.closed = true
+		close(p.done)
+	}
+	select {
+	case <-p.exited:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
 func (p *prefetchReader) Close() {
 	if !p.closed {
 		p.closed = true
 		close(p.done)
-		p.cancel()
 	}
+	p.cancel()
+	<-p.exited
 }
 
 type countingWriter struct {

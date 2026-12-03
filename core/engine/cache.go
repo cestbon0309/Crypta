@@ -6,19 +6,29 @@ import (
 	"sync"
 )
 
-// maxBlockCacheBytes caps the in-memory decrypted block cache. 32 MiB holds
+// maxBlockCacheBytes caps the in-memory decrypted block cache. 64 MiB holds
 // large MP4 moov atoms (up to ~10 MiB), initial playback keyframes, and
 // recent seek hotspots simultaneously while staying lightweight on iOS.
-const maxBlockCacheBytes = 32 << 20
+const maxBlockCacheBytes = 64 << 20
+
+// maxWaitAhead is how far (in blocks, 8 MiB) ahead of an in-flight stream's
+// cursor a reader still waits for it instead of opening its own range.
+const maxWaitAhead = 128
 
 type blockKey struct {
 	file string
 	blk  int64
 }
 
+// headPinBlocks (16 MiB) is the leading region of the playing file that is
+// kept out of LRU eviction: players re-read the MP4 index and first samples
+// on every seek, and refetching them costs a full remote round trip.
+const headPinBlocks = 256
+
 type blockEntry struct {
 	key  blockKey
 	data []byte
+	head bool
 }
 
 // rangeFlight tracks an in-flight sequential remote read of blocks [start, end]
@@ -33,6 +43,12 @@ type rangeFlight struct {
 	nextBlk int64 // blocks in [start, nextBlk) have been stored in cache
 	done    bool
 	notify  chan struct{}
+
+	// A lingering flight outlived the request that opened it; demand is the
+	// highest block a later reader asked for, and paces its read-ahead.
+	lingering bool
+	demand    int64
+	demandCh  chan struct{}
 }
 
 func (rf *rangeFlight) advance(nextBlk int64) {
@@ -57,19 +73,23 @@ func (rf *rangeFlight) finish() {
 // blockCache is a bounded, thread-safe LRU cache of decrypted 64 KiB blocks
 // with in-flight range deduplication.
 type blockCache struct {
-	mu      sync.Mutex
-	gen     uint64
-	max     int64
-	bytes   int64
-	ll      *list.List
-	items   map[blockKey]*list.Element
-	flights map[string][]*rangeFlight
+	mu    sync.Mutex
+	gen   uint64
+	max   int64
+	bytes int64
+	ll    *list.List
+	// head holds the pinned leading blocks of headFile, outside the LRU budget.
+	head     *list.List
+	headFile string
+	items    map[blockKey]*list.Element
+	flights  map[string][]*rangeFlight
 }
 
 func newBlockCache(maxBytes int64) *blockCache {
 	return &blockCache{
 		max:     maxBytes,
 		ll:      list.New(),
+		head:    list.New(),
 		items:   map[blockKey]*list.Element{},
 		flights: map[string][]*rangeFlight{},
 	}
@@ -82,10 +102,38 @@ func (c *blockCache) get(k blockKey) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el := c.items[k]; el != nil {
-		c.ll.MoveToFront(el)
-		return el.Value.(*blockEntry).data
+		e := el.Value.(*blockEntry)
+		if !e.head {
+			c.ll.MoveToFront(el)
+		}
+		return e.data
 	}
 	return nil
+}
+
+// setHead pins the leading blocks of file, releasing the previous file's.
+func (c *blockCache) setHead(file string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.headFile == file {
+		return
+	}
+	for el := c.head.Front(); el != nil; el = el.Next() {
+		delete(c.items, el.Value.(*blockEntry).key)
+	}
+	c.head.Init()
+	c.headFile = file
+	for blk := int64(0); blk < headPinBlocks; blk++ {
+		if el := c.items[blockKey{file, blk}]; el != nil {
+			e := c.ll.Remove(el).(*blockEntry)
+			c.bytes -= int64(len(e.data))
+			e.head = true
+			c.items[e.key] = c.head.PushFront(e)
+		}
+	}
 }
 
 func (c *blockCache) has(k blockKey) bool {
@@ -143,9 +191,15 @@ func (c *blockCache) putIfGen(gen uint64, k blockKey, data []byte) bool {
 func (c *blockCache) putLocked(k blockKey, data []byte) {
 	if el := c.items[k]; el != nil {
 		e := el.Value.(*blockEntry)
-		c.bytes += int64(len(data)) - int64(len(e.data))
-		e.data = data
+		e.data, data = data, e.data
+		if e.head {
+			return
+		}
+		c.bytes += int64(len(e.data)) - int64(len(data))
 		c.ll.MoveToFront(el)
+	} else if k.file == c.headFile && k.blk < headPinBlocks {
+		c.items[k] = c.head.PushFront(&blockEntry{key: k, data: data, head: true})
+		return
 	} else {
 		el = c.ll.PushFront(&blockEntry{key: k, data: data})
 		c.items[k] = el
@@ -170,6 +224,7 @@ func (c *blockCache) clear() {
 	c.mu.Lock()
 	c.gen++
 	c.ll.Init()
+	c.head.Init()
 	clear(c.items)
 	c.bytes = 0
 	var stale []*rangeFlight
@@ -226,7 +281,6 @@ func (c *blockCache) endFlight(rf *rangeFlight) {
 // findFlightLocked returns the best active flight covering blk within a
 // reasonable distance (at most 128 blocks = 8 MiB ahead of its current cursor).
 func (c *blockCache) findFlightLocked(file string, blk int64) *rangeFlight {
-	const maxWaitAhead = 128
 	var best *rangeFlight
 	var bestDist int64 = maxWaitAhead + 1
 	for _, rf := range c.flights[file] {
@@ -255,6 +309,31 @@ func (c *blockCache) hasFlight(file string, blk int64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.findFlightLocked(file, blk) != nil
+}
+
+// noteDemand tells lingering flights of file that a reader wants blk.
+func (c *blockCache) noteDemand(file string, blk int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, rf := range c.flights[file] {
+		if blk < rf.start || blk > rf.end {
+			continue
+		}
+		rf.mu.Lock()
+		// A reader far ahead of the stream opens its own remote range; it
+		// must not make this one download everything in between.
+		if rf.lingering && blk > rf.demand && blk-rf.nextBlk <= maxWaitAhead {
+			rf.demand = blk
+			select {
+			case rf.demandCh <- struct{}{}:
+			default:
+			}
+		}
+		rf.mu.Unlock()
+	}
 }
 
 // nextFlightStart returns the smallest active flight start strictly greater

@@ -894,7 +894,7 @@ class ChatBoard:
             log.warning("core unreachable while polling %d transfers: %s", len(watching), e)
             return
         by_id = {j["id"]: j for j in jobs}
-        phases = {"downloading": "下载到服务器", "uploading": "加密上传"}
+        phases = {"downloading": "下载到服务器", "remuxing": "整理视频", "uploading": "加密上传"}
         for entry in watching:
             cur = by_id.get(entry.key)
             if cur is None:
@@ -1061,7 +1061,7 @@ async def follow(status: Status, job: dict, note: str = "", stage: Path | None =
     """
     file_id = job["id"]
     status.file_id = file_id
-    phases = {"downloading": "下载到服务器", "uploading": "加密上传"}
+    phases = {"downloading": "下载到服务器", "remuxing": "整理视频", "uploading": "加密上传"}
     while True:
         await asyncio.sleep(INTERVAL)
         try:

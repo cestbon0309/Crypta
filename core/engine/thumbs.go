@@ -137,7 +137,7 @@ func frame(ctx context.Context, file, name string) ([]byte, error) {
 func (m *Manager) thumbnail(ctx context.Context, t *Transfer, fs *FS) error {
 	ctx, cancel := context.WithTimeout(ctx, thumbLimit)
 	defer cancel()
-	data, err := frame(ctx, m.abs(t.Local), path.Base(t.Remote))
+	data, err := frame(ctx, m.source(t), path.Base(t.Remote))
 	if data == nil {
 		return err
 	}

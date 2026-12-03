@@ -81,7 +81,7 @@ type Transfer struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`
 	State  string `json:"state"`
-	Phase  string `json:"phase,omitempty"` // "downloading" or "uploading" for url jobs
+	Phase  string `json:"phase,omitempty"` // "downloading", "remuxing" or "uploading"
 	Source string `json:"source,omitempty"`
 	// Local is relative to the files directory unless absolute.
 	Local        string    `json:"local,omitempty"`
@@ -112,6 +112,9 @@ type Transfer struct {
 	Piece int64  `json:"piece,omitempty"`
 	// ETag or Last-Modified of a partly fetched URL, sent as If-Range.
 	Validator string `json:"validator,omitempty"`
+	// Tidy is "done" once the file was rewritten for streaming before its
+	// upload (the copy is in the work directory), "skip" when it was not.
+	Tidy string `json:"tidy,omitempty"`
 	// External is set while a plugin is still fetching the file of an
 	// upload: the plugin reports the progress and no worker runs the job.
 	External bool `json:"external,omitempty"`
@@ -147,6 +150,9 @@ type Manager struct {
 	// AllowPrivateURLs lets URL jobs reach loopback, private and link-local
 	// addresses (cloud metadata, services next to the server).
 	AllowPrivateURLs bool
+	// Remux rewrites MP4 and MOV files that would stream badly before
+	// their upload; it needs ffmpeg.
+	Remux bool
 	// PikPak enables jobs that fetch from a PikPak account.
 	PikPak *PikPak
 	wg     sync.WaitGroup
@@ -273,11 +279,16 @@ func (m *Manager) run(ctx context.Context, t *Transfer, fs *FS) {
 	var err error
 	switch t.Kind {
 	case KindUpload:
-		err = m.upload(ctx, t, fs)
+		if err = m.tidy(ctx, t); err == nil {
+			err = m.upload(ctx, t, fs)
+		}
 	case KindDownload:
 		err = m.download(ctx, t, fs)
 	case KindURL:
 		if err = m.fetch(ctx, t); err == nil {
+			err = m.tidy(ctx, t)
+		}
+		if err == nil {
 			err = m.upload(ctx, t, fs)
 		}
 	case KindPikPak:
@@ -516,7 +527,7 @@ func (m *Manager) send(ctx context.Context, fs *FS, src io.ReaderAt, size int64,
 }
 
 func (m *Manager) upload(ctx context.Context, t *Transfer, fs *FS) error {
-	src, err := os.Open(m.abs(t.Local))
+	src, err := os.Open(m.source(t))
 	if err != nil {
 		return err
 	}
@@ -1008,7 +1019,7 @@ func (m *Manager) copy(in io.Reader, out io.Writer, t *Transfer, pos int64) erro
 // fetch downloads t.URL into the work directory, resuming with a Range
 // request when the server allows it, then turns t into an upload.
 func (m *Manager) fetch(ctx context.Context, t *Transfer) error {
-	if t.Phase == "uploading" && t.Local != "" {
+	if (t.Phase == "uploading" || t.Phase == "remuxing") && t.Local != "" {
 		if _, err := os.Stat(m.abs(t.Local)); err == nil {
 			return nil
 		}

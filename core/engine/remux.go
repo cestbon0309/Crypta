@@ -128,6 +128,11 @@ func (m *Manager) tidy(ctx context.Context, t *Transfer) error {
 	out := m.tidyPath(t)
 	format := remuxFormats[remuxExt(t)]
 	m.mu.Unlock()
+	if own {
+		// Next to the file it replaces: the work directory may be on
+		// another volume, where a rename would not work.
+		out = m.abs(local) + ".tidy"
+	}
 	if !m.Remux || format == "" || state != "" || started {
 		return nil
 	}
@@ -192,7 +197,9 @@ func (m *Manager) tidy(ctx context.Context, t *Transfer) error {
 	// A file of the job's own is replaced, so that no second copy is kept
 	// while it is uploaded and a canceled job leaves what it would have.
 	if own {
-		os.Rename(out, src)
+		if err := os.Rename(out, src); err != nil {
+			return skip("cannot replace the file")
+		}
 	}
 	m.update(t, func() { t.Tidy = tidyDone })
 	log.Printf("file=%s remux done duration=%s", id, time.Since(started0).Round(time.Millisecond))

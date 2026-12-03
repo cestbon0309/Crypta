@@ -53,7 +53,7 @@ type rangeFlight struct {
 
 func (rf *rangeFlight) advance(nextBlk int64) {
 	rf.mu.Lock()
-	if nextBlk > rf.nextBlk {
+	if nextBlk > rf.nextBlk && !rf.done {
 		rf.nextBlk = nextBlk
 		close(rf.notify)
 		rf.notify = make(chan struct{})

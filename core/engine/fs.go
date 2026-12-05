@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,6 +67,8 @@ type FS struct {
 	listFlights    map[string]*listFlight
 	nonceFlights   map[string]*nonceFlight
 	startupFlights map[string]time.Time
+	lingerMu       sync.Mutex
+	lingerQ        []chan struct{}
 }
 
 const (
@@ -566,6 +569,9 @@ func (f *FS) openPart(ctx context.Context, it *Item, offset, length int64, fileI
 		cache:   !remote.IsBulk(ctx),
 		metrics: streamMetricsFrom(ctx),
 	}
+	if r.cache && partIdx == 0 {
+		f.blocks.setHead(r.fileKey)
+	}
 	// If caching is disabled (bulk downloads), or the starting block is neither
 	// cached nor already being fetched by an in-flight worker, open the remote
 	// eagerly so errors (e.g. bad header / 404) are returned from Open before
@@ -596,6 +602,21 @@ func plainBlockLen(fileSize, blk int64) int64 {
 // next player ranges hit RAM at 0ms and the HTTP/1.1 socket returns cleanly
 // to the idle keep-alive pool.
 const minSmallReadAheadBlocks = 32
+
+// When a player drops a streaming range it usually asks for the bytes right
+// after it moments later. Instead of closing the remote stream (a new one
+// costs about a second), up to maxLingers streams keep reading into the block
+// cache, at most lingerAheadBlocks (8 MiB) past the last block a reader asked
+// for, and close after lingerIdle without a reader. Until a reader comes back
+// to the stream it reads only lingerProbeBlocks (2 MiB): after a seek nobody
+// does, and the old position must not take bandwidth from the new one.
+const (
+	lingerProbeBlocks = 32
+	lingerAheadBlocks = 128
+	lingerIdle        = 20 * time.Second
+	lingerStall       = 15 * time.Second
+	maxLingers        = 4
+)
 
 type cachedPartReader struct {
 	f             *FS
@@ -652,6 +673,7 @@ func (r *cachedPartReader) Read(p []byte) (int, error) {
 		}
 		if r.body == nil {
 			if r.cache {
+				r.f.blocks.noteDemand(r.fileKey, r.curBlk)
 				if data := r.f.blocks.waitBlock(r.ctx, r.fileKey, r.curBlk); data != nil {
 					if r.metrics != nil {
 						r.metrics.CacheHits.Add(1)
@@ -820,15 +842,20 @@ func (r *cachedPartReader) openRemote() error {
 
 	// Route cached streaming/prefetch opens through the HTTP/1.1 pool so
 	// concurrent ranges never experience HTTP/2 head-of-line blocking.
-	// When expanded for small-range read-ahead, open with a detached timeout
-	// context linked to r.ctx via AfterFunc so normal completion can hand off
-	// the remaining <=2 MiB to a background drainer without being killed by
-	// api.file's defer pcancel().
+	// Cached opens use a detached context linked to r.ctx via AfterFunc so
+	// the stream can be handed to a background drainer (finishOnComplete,
+	// Linger) without being killed by api.file's defer pcancel(). Small-range
+	// read-ahead also gets a timeout.
 	openCtx := r.ctx
 	var detCancel context.CancelFunc
 	var stopCancel func() bool
-	if expanded {
-		openCtx, detCancel = context.WithTimeout(WithTraceSID(context.Background(), TraceSID(r.ctx)), 10*time.Second)
+	if r.cache {
+		base := WithTraceSID(context.Background(), TraceSID(r.ctx))
+		if expanded {
+			openCtx, detCancel = context.WithTimeout(base, 10*time.Second)
+		} else {
+			openCtx, detCancel = context.WithCancel(base)
+		}
 		stopCancel = context.AfterFunc(r.ctx, detCancel)
 	}
 	var dataNT *remote.NetTiming
@@ -1007,6 +1034,103 @@ func (r *cachedPartReader) finishOnComplete() {
 		}
 	}
 	r.closeRemote()
+}
+
+// Linger closes the reader like Close, except that a live remote stream keeps
+// filling the block cache for the reader that follows (see lingerAheadBlocks).
+// The caller must not use the reader concurrently.
+func (r *cachedPartReader) Linger() {
+	rf := r.flight
+	if r.body == nil || !r.cache || rf == nil || r.detCancel == nil || r.curBlk > r.remoteLastBlk {
+		r.closeRemote()
+		return
+	}
+	if r.stopCancel != nil && !r.stopCancel() {
+		r.closeRemote()
+		return
+	}
+	// The newest stream is where the player is now: it replaces the oldest.
+	evict := make(chan struct{})
+	r.f.lingerMu.Lock()
+	if len(r.f.lingerQ) >= maxLingers {
+		close(r.f.lingerQ[0])
+		r.f.lingerQ = r.f.lingerQ[1:]
+	}
+	r.f.lingerQ = append(r.f.lingerQ, evict)
+	r.f.lingerMu.Unlock()
+	body, dec, cancel := r.body, r.dec, r.detCancel
+	startBlk, endBlk := r.curBlk, r.remoteLastBlk
+	fileKey, fileSize, f := r.fileKey, r.it.Size, r.f
+	traceCtx, fileID, partIdx := WithTraceSID(context.Background(), TraceSID(r.ctx)), r.fileID, r.partIdx
+	r.body, r.dec, r.flight, r.detCancel, r.stopCancel = nil, nil, nil, nil, nil
+	demandCh := make(chan struct{}, 1)
+	rf.mu.Lock()
+	rf.lingering = true
+	rf.demand = startBlk - 1
+	rf.demandCh = demandCh
+	rf.mu.Unlock()
+	go func() {
+		t0 := time.Now()
+		blk, reason := startBlk, "end"
+		// A remote that stops sending must not hold a linger slot forever.
+		stall := time.AfterFunc(lingerStall, cancel)
+		defer func() {
+			stall.Stop()
+			cancel()
+			body.Close()
+			f.blocks.endFlight(rf)
+			f.lingerMu.Lock()
+			if i := slices.Index(f.lingerQ, evict); i >= 0 {
+				f.lingerQ = slices.Delete(f.lingerQ, i, i+1)
+			}
+			f.lingerMu.Unlock()
+			RecordTrace(traceCtx, "fs.linger_done", "file", fileID, "part", partIdx, "blk", startBlk, "blocks", blk-startBlk, "ms", time.Since(t0).Milliseconds(), "reason", reason)
+		}()
+		idle := time.NewTimer(lingerIdle)
+		defer idle.Stop()
+		for ; blk <= endBlk; blk++ {
+			for {
+				rf.mu.Lock()
+				demand := rf.demand
+				rf.mu.Unlock()
+				ahead := int64(lingerProbeBlocks)
+				if demand >= startBlk {
+					ahead = lingerAheadBlocks
+				}
+				if blk-demand <= ahead {
+					break
+				}
+				stall.Stop()
+				select {
+				case <-demandCh:
+					idle.Reset(lingerIdle)
+				case <-idle.C:
+					reason = "idle"
+					return
+				case <-evict:
+					reason = "evicted"
+					return
+				}
+			}
+			select {
+			case <-evict:
+				reason = "evicted"
+				return
+			default:
+			}
+			stall.Reset(lingerStall)
+			buf := make([]byte, plainBlockLen(fileSize, blk))
+			if _, err := io.ReadFull(dec, buf); err != nil {
+				reason = "read_error"
+				return
+			}
+			if !f.blocks.putIfGen(rf.gen, blockKey{fileKey, blk}, buf) {
+				reason = "cache_cleared"
+				return
+			}
+			rf.advance(blk + 1)
+		}
+	}()
 }
 
 func (r *cachedPartReader) closeRemote() {

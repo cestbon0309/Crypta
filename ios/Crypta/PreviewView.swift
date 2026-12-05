@@ -514,6 +514,16 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 ("state", "readyToPlay"),
                 ("elapsed_ms", "\(dt)")
             ])
+            for (i, t) in item.tracks.enumerated() {
+                guard let at = t.assetTrack else { continue }
+                PlaybackLog.shared.record("player.av_track", sid: sid, [
+                    ("idx", "\(i)"),
+                    ("type", at.mediaType.rawValue),
+                    ("enabled", "\(t.isEnabled)"),
+                    ("kbps", "\(Int(at.estimatedDataRate / 1000))"),
+                    ("bytes", "\(at.totalSampleDataLength)")
+                ])
+            }
             updateAVDuration(item.duration)
             updateAVAspect(item.presentationSize)
             if let p = pending, durationSeconds > 0 {
@@ -643,7 +653,7 @@ final class Player: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         avFallbackWork = nil
         // Now that the first frame is on screen, enable Apple's smooth mid-playback stall recovery.
         avPlayer.automaticallyWaitsToMinimizeStalling = true
-        avPlayer.currentItem?.preferredForwardBufferDuration = 4.0
+        avPlayer.currentItem?.preferredForwardBufferDuration = 30.0
 
         let ttff = Int(((CFAbsoluteTimeGetCurrent() - openStartedAt) * 1000).rounded())
         firstFrameTTFFMs = ttff

@@ -50,7 +50,7 @@ const $ = id => document.getElementById(id);
 let token = localStorage.getItem("crypta-token") || "";
 const size = n => { const u = ["B","KB","MB","GB","TB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + " " + u[i]; };
 const states = { queued:"排队中", running:"进行中", paused:"已暂停", done:"已完成", failed:"失败", canceled:"已取消" };
-const phases = { downloading:"下载到服务器", uploading:"加密上传到 Google Drive" };
+const phases = { downloading:"下载到服务器", remuxing:"整理视频", uploading:"加密上传到 Google Drive" };
 async function call(path, body) {
   const r = await fetch(path, { method: body === undefined ? "GET" : "POST", headers: { Authorization: "Bearer " + token }, body: body === undefined ? undefined : JSON.stringify(body) });
   if (r.status === 401) { show(false); throw new Error("unauthorized"); }

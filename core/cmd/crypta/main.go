@@ -92,6 +92,11 @@ func serve() error {
 	if err != nil {
 		return err
 	}
+	if tm.Remux = os.Getenv("CRYPTA_REMUX") == "1"; tm.Remux {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			fmt.Fprintln(os.Stderr, "crypta: CRYPTA_REMUX is set but ffmpeg is not installed; files are uploaded as they are")
+		}
+	}
 	if v := os.Getenv("CRYPTA_UPLOAD_PARALLEL"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
